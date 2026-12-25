@@ -325,7 +325,7 @@ fn App() -> impl IntoView {
                         <span class="app-brand-name">"STIXK"</span>
                         <span class="app-brand-sub">
                             {move || if bridge::is_tauri() {
-                                tr(lang.get(), "Prism v0.1.0", "Prism v0.1.0")
+                                tr(lang.get(), "Prism v0.1.1", "Prism v0.1.1")
                             } else {
                                 tr(lang.get(), "Mobile Preview", "Pratinjau Mobile")
                             }}

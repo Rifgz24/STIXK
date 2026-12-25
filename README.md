@@ -10,8 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Rifgz24/STIXK/releases"><img src="https://img.shields.io/github/v/release/Rifgz24/STIXK?style=flat-square&color=15B77E" alt="Latest Release" /></a>
-  <a href="https://github.com/Rifgz24/STIXK/actions/workflows/android-apk.yml"><img src="https://img.shields.io/github/actions/workflow/status/Rifgz24/STIXK/android-apk.yml?style=flat-square&label=Android%20APK&color=0783C5" alt="Android APK Build" /></a>
+  <a href="https://stixk.vercel.app"><img src="https://img.shields.io/badge/Live%20Web-stixk.vercel.app-15B77E?style=flat-square" alt="Live Web App" /></a>
+  <a href="https://github.com/Rifgz24/STIXK/releases"><img src="https://img.shields.io/github/v/release/Rifgz24/STIXK?style=flat-square&color=0783C5" alt="Latest Release" /></a>
+  <a href="https://github.com/Rifgz24/STIXK/actions/workflows/android-apk.yml"><img src="https://img.shields.io/github/actions/workflow/status/Rifgz24/STIXK/android-apk.yml?style=flat-square&label=Android%20APK" alt="Android APK Build" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-14171A?style=flat-square" alt="MIT License" /></a>
 </p>
 
