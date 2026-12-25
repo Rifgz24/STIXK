@@ -2,6 +2,7 @@ package com.rifgz.stixk
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.webkit.JavascriptInterface
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -9,9 +10,52 @@ import java.io.File
 
 /**
  * Exposed to WebView as `window.StixkAndroid`.
- * Fires WhatsApp ENABLE_STICKER_PACK intent and Android native Share sheet.
+ * Fires WhatsApp ENABLE_STICKER_PACK intent, Android Share sheet, and background conversion service.
  */
 class WhatsAppBridge(private val activity: Activity) {
+
+    @JavascriptInterface
+    fun startBackgroundConvert(title: String, total: Int) {
+        try {
+            val intent = Intent(activity, ConversionForegroundService::class.java).apply {
+                action = ConversionForegroundService.ACTION_START
+                putExtra(ConversionForegroundService.EXTRA_TITLE, title)
+                putExtra(ConversionForegroundService.EXTRA_TOTAL, total)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                activity.startForegroundService(intent)
+            } else {
+                activity.startService(intent)
+            }
+        } catch (_: Exception) {
+            // Degrade gracefully if OEM restricts foreground service start.
+        }
+    }
+
+    @JavascriptInterface
+    fun updateBackgroundConvert(title: String, done: Int, total: Int) {
+        try {
+            val intent = Intent(activity, ConversionForegroundService::class.java).apply {
+                action = ConversionForegroundService.ACTION_UPDATE
+                putExtra(ConversionForegroundService.EXTRA_TITLE, title)
+                putExtra(ConversionForegroundService.EXTRA_DONE, done)
+                putExtra(ConversionForegroundService.EXTRA_TOTAL, total)
+            }
+            activity.startService(intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    @JavascriptInterface
+    fun stopBackgroundConvert() {
+        try {
+            val intent = Intent(activity, ConversionForegroundService::class.java).apply {
+                action = ConversionForegroundService.ACTION_STOP
+            }
+            activity.startService(intent)
+        } catch (_: Exception) {
+        }
+    }
 
     @JavascriptInterface
     fun addPackToWhatsApp(packId: String, packTitle: String): String {

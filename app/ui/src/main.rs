@@ -317,11 +317,15 @@ fn App() -> impl IntoView {
         set_added_ids.set(BTreeSet::new());
         set_conv_progress.set(ProgressSnapshot { done: 0, total: idxs.len(), active: true });
         set_conv_busy.set(true);
+        let bg_title = if title.trim().is_empty() { pack_name.clone() } else { title.clone() };
+        bridge::start_bg_convert(&bg_title, idxs.len());
+        let bg_title_poll = bg_title.clone();
         spawn_local(async move {
             while conv_busy.get_untracked() {
                 let pr = bridge::get_convert_progress().await;
                 if pr.active {
-                    set_conv_progress.set(pr);
+                    set_conv_progress.set(pr.clone());
+                    bridge::update_bg_convert(&bg_title_poll, pr.done, pr.total);
                 }
                 bridge::sleep_ms(450).await;
             }
@@ -334,6 +338,7 @@ fn App() -> impl IntoView {
                 }
                 Err(e) => set_conv_err.set(Some(e)),
             }
+            bridge::stop_bg_convert();
             set_conv_busy.set(false);
             set_conv_progress.set(ProgressSnapshot::default());
         });
@@ -480,11 +485,14 @@ fn App() -> impl IntoView {
         set_added_ids.set(BTreeSet::new());
         set_local_progress.set(ProgressSnapshot { done: 0, total: files.len(), active: true });
         set_local_busy.set(true);
+        bridge::start_bg_convert(&title, files.len());
+        let bg_title = title.clone();
         spawn_local(async move {
             while local_busy.get_untracked() {
                 let pr = bridge::get_convert_progress().await;
                 if pr.active {
-                    set_local_progress.set(pr);
+                    set_local_progress.set(pr.clone());
+                    bridge::update_bg_convert(&bg_title, pr.done, pr.total);
                 }
                 bridge::sleep_ms(450).await;
             }
@@ -497,6 +505,7 @@ fn App() -> impl IntoView {
                 }
                 Err(e) => set_local_err.set(Some(e)),
             }
+            bridge::stop_bg_convert();
             set_local_busy.set(false);
             set_local_progress.set(ProgressSnapshot::default());
         });
@@ -519,11 +528,13 @@ fn App() -> impl IntoView {
         set_wa_err.set(None);
         set_wa_res.set(None);
         set_wa_busy.set(true);
+        bridge::start_bg_convert("Telegram Zip", files.len());
         spawn_local(async move {
             match bridge::convert_wa_to_tg(&files).await {
                 Ok(res) => set_wa_res.set(Some(res)),
                 Err(e) => set_wa_err.set(Some(e)),
             }
+            bridge::stop_bg_convert();
             set_wa_busy.set(false);
         });
     };
@@ -701,8 +712,8 @@ fn App() -> impl IntoView {
                                                 <p class="pack-split-note">
                                                     {move || tr(
                                                         lang.get(),
-                                                        "Packs over 30 stickers split automatically into (1/N), (2/N), etc.",
-                                                        "Pack di atas 30 stiker otomatis dipecah menjadi (1/N), (2/N), dst.",
+                                                        "Packs over 30 stickers split automatically into Name 1, Name 2, etc.",
+                                                        "Pack di atas 30 stiker otomatis dipecah menjadi Nama 1, Nama 2, dst.",
                                                     )}
                                                 </p>
                                             </form>

@@ -776,11 +776,10 @@ fn store_groups(
             continue;
         }
         let chunks = split_wa_chunks(&group);
-        let total_parts = chunks.len();
-        let multi = total_parts > 1;
+        let multi = chunks.len() > 1;
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let ptitle = if multi {
-                format!("{title} ({}/{total_parts})", idx + 1)
+                format!("{title} {}", idx + 1)
             } else {
                 title.to_string()
             };

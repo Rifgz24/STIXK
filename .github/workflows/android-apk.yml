@@ -139,25 +139,36 @@ jobs:
         run: |
           APK="dist-apk/${{ steps.meta.outputs.apk_name }}"
           TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
           CODENAME="${{ steps.meta.outputs.codename }}"
-          NOTES=$(cat <<EOF
-          ## STIXK ${TAG} "${CODENAME}"
-
-          First public Android release of STIXK, a two-way Telegram and WhatsApp sticker converter built in Rust.
-
-          ### Highlights
-          - **Liquid Glass Android UI**: 3-tab thumb-first navigation (Convert, Library, Settings) with Dark Glass and Light Glass themes.
-          - **Bilingual (EN / ID)**: English default with live Indonesian language toggle.
-          - **Direct WhatsApp Import**: Built-in Android \`StickerContentProvider\` (\`ENABLE_STICKER_PACK\` intent) supporting both static and animated packs on WhatsApp and WhatsApp Business.
-          - **All Sticker Formats**: Static WebP/PNG/JPG, animated Lottie (\`.tgs\`), VP9 video (\`.webm\` with alpha), GIF, and \`.wastickers\` to Telegram \`.zip\`.
-          - **Proxy-First Setup**: Connects to a STIXK proxy server (keeps your Telegram Bot Token off the device) while running sticker encoding locally on the phone.
-
-          ### Install
-          1. Download \`${{ steps.meta.outputs.apk_name }}\` below (ARM64 Android).
-          2. Install the APK on your Android device.
-          3. In **Settings**, enter your STIXK Proxy Server URL (or expand Advanced to use a personal Bot Token), then paste any Telegram pack link and tap **Add to WhatsApp**.
-          EOF
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+          python3 - "$VER" "$TAG" "$CODENAME" "$APK_NAME" << 'PY'
+          import pathlib, re, sys
+          ver, tag, codename, apk_name = sys.argv[1:5]
+          changelog = pathlib.Path("CHANGELOG.md")
+          section = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              m = re.search(
+                  rf"^##\s+\[{re.escape(ver)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)",
+                  text,
+                  flags=re.M | re.S,
+              )
+              if m:
+                  section = m.group(1).strip()
+          if not section:
+              section = f"Android release of STIXK {tag} \"{codename}\"."
+          notes = (
+              f"## STIXK {tag} \"{codename}\"\n\n"
+              f"{section}\n\n"
+              f"### Install (Android ARM64)\n"
+              f"1. Download `{apk_name}` below.\n"
+              f"2. Install the APK on your Android device (if upgrading from a test artifact build, uninstall the previous build first).\n"
+              f"3. Paste any Telegram sticker pack link on Home, set Pack Name & Author if desired, tap **Fetch & Convert**, then tap **Add to WhatsApp** on each ready pack.\n"
           )
+          pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
+          PY
           gh release create "$TAG" "$APK" \
+            --target "$GITHUB_SHA" \
             --title "STIXK ${TAG} \"${CODENAME}\"" \
-            --notes "$NOTES"
+            --notes-file release_notes.md

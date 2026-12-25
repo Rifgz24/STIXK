@@ -14,7 +14,7 @@ MANIFEST = ANDROID_MAIN / "AndroidManifest.xml"
 PKG_DIR.mkdir(parents=True, exist_ok=True)
 XML_DIR.mkdir(parents=True, exist_ok=True)
 
-for kt in ("MainActivity.kt", "StickerContentProvider.kt", "WhatsAppBridge.kt"):
+for kt in ("MainActivity.kt", "StickerContentProvider.kt", "WhatsAppBridge.kt", "ConversionForegroundService.kt"):
     shutil.copy2(SRC_KT / kt, PKG_DIR / kt)
 
 (XML_DIR / "stixk_file_paths.xml").write_text(
@@ -31,6 +31,17 @@ ANDROID_NS = "http://schemas.android.com/apk/res/android"
 ET.register_namespace("android", ANDROID_NS)
 tree = ET.parse(MANIFEST)
 root = tree.getroot()
+
+# Ensure foreground service + wakelock + notifications permissions for background conversion
+existing_perms = {p.attrib.get(f"{{{ANDROID_NS}}}name") for p in root.findall("uses-permission")}
+for perm in (
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
+):
+    if perm not in existing_perms:
+        ET.SubElement(root, "uses-permission", {f"{{{ANDROID_NS}}}name": perm})
 
 # Ensure <queries> for WhatsApp and WhatsApp Business (Android 11+)
 queries = root.find("queries")
@@ -76,6 +87,19 @@ if "com.rifgz.stixk.fileprovider" not in existing_providers:
         {
             f"{{{ANDROID_NS}}}name": "android.support.FILE_PROVIDER_PATHS",
             f"{{{ANDROID_NS}}}resource": "@xml/stixk_file_paths",
+        },
+    )
+
+existing_services = {s.attrib.get(f"{{{ANDROID_NS}}}name") for s in app.findall("service")}
+if ".ConversionForegroundService" not in existing_services:
+    ET.SubElement(
+        app,
+        "service",
+        {
+            f"{{{ANDROID_NS}}}name": ".ConversionForegroundService",
+            f"{{{ANDROID_NS}}}enabled": "true",
+            f"{{{ANDROID_NS}}}exported": "false",
+            f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
         },
     )
 

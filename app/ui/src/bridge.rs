@@ -94,6 +94,33 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "StixkAndroid"], js_name = shareFile, catch)]
     fn android_share_file(file_path: &str, mime_type: &str) -> Result<String, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "StixkAndroid"], js_name = startBackgroundConvert, catch)]
+    fn android_start_bg(title: &str, total: i32) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "StixkAndroid"], js_name = updateBackgroundConvert, catch)]
+    fn android_update_bg(title: &str, done: i32, total: i32) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "StixkAndroid"], js_name = stopBackgroundConvert, catch)]
+    fn android_stop_bg() -> Result<(), JsValue>;
+}
+
+pub fn start_bg_convert(title: &str, total: usize) {
+    if has_android_bridge() {
+        let _ = android_start_bg(title, total as i32);
+    }
+}
+
+pub fn update_bg_convert(title: &str, done: usize, total: usize) {
+    if has_android_bridge() {
+        let _ = android_update_bg(title, done as i32, total as i32);
+    }
+}
+
+pub fn stop_bg_convert() {
+    if has_android_bridge() {
+        let _ = android_stop_bg();
+    }
 }
 
 fn has_android_bridge() -> bool {
