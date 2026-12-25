@@ -3,6 +3,12 @@
 All notable changes to **STIXK** are documented here.
 Versioning follows SemVer with optical glass codenames (`0.1.x` "Prism").
 
+## [0.1.1] - 2026-12-25 ("Prism")
+
+### Added
+- **Web-to-APK Sync (`stixk://import`)**: tapping **Add to WhatsApp** on the STIXK website (`https://stixk.vercel.app`) detects if the STIXK Android app is installed; if installed, it opens STIXK, syncs the converted pack directly, and pops up WhatsApp's Add dialog automatically. If not installed, it redirects to the latest GitHub Release.
+- **Web App Workflow Parity**: added Pack Name + Author fields on Web home, **Fetch & Convert** / **Pick Stickers** flow, balanced `Name 1`, `Name 2` multi-pack split, and tactile **Ready for WhatsApp** pack cards with per-pack `.wastickers` downloads.
+
 ## [0.1.0] - 2026-12-25 ("Prism")
 
 First public release of **STIXK**, a Rust-powered two-way Telegram and WhatsApp sticker converter (Web + Android APK).

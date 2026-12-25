@@ -259,6 +259,50 @@ fn App() -> impl IntoView {
     let local_input_ref = NodeRef::<leptos::html::Input>::new();
     let wa_input_ref = NodeRef::<leptos::html::Input>::new();
 
+    let handle_web_sync_url = move |deep_url: String| {
+        if deep_url.trim().is_empty() {
+            return;
+        }
+        let l = lang.get_untracked();
+        set_tab.set(Tab::Convert);
+        set_dir.set(Dir::TgToWa);
+        set_source_mode.set(SourceMode::TgLink);
+        set_conv_err.set(None);
+        set_import_msg.set(Some((
+            true,
+            tr(l, "Syncing pack from STIXK Web...", "Menyinkronkan pack dari Web STIXK...").into(),
+        )));
+        set_conv_busy.set(true);
+        bridge::start_bg_convert("Web Sync", 0);
+        spawn_local(async move {
+            match bridge::import_synced_pack_from_web(&deep_url).await {
+                Ok(saved) => {
+                    let pack_id = saved.id.clone();
+                    let pack_title = saved.title.clone();
+                    set_conv_res.set(Some(ConvertResult {
+                        packs: vec![saved],
+                        skipped: 0,
+                        message: format!("Synced '{pack_title}' from Web."),
+                    }));
+                    set_saved_packs.set(bridge::list_saved_packs().await);
+                    match bridge::import_to_whatsapp(&pack_id).await {
+                        Ok(msg) => {
+                            set_added_ids.update(|s| { s.insert(pack_id); });
+                            set_import_msg.set(Some((true, msg)));
+                        }
+                        Err(err) => set_import_msg.set(Some((false, err))),
+                    }
+                }
+                Err(e) => {
+                    set_conv_err.set(Some(e));
+                    set_import_msg.set(None);
+                }
+            }
+            bridge::stop_bg_convert();
+            set_conv_busy.set(false);
+        });
+    };
+
     Effect::new(move |_| {
         spawn_local(async move {
             let s = bridge::get_settings().await;
@@ -271,7 +315,26 @@ fn App() -> impl IntoView {
             set_settings.set(s);
             let packs = bridge::list_saved_packs().await;
             set_saved_packs.set(packs);
+            if let Some(pending) = bridge::consume_pending_import_url() {
+                handle_web_sync_url(pending);
+            }
         });
+        if let Some(win) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |ev: web_sys::CustomEvent| {
+                let url = ev
+                    .detail()
+                    .as_string()
+                    .or_else(bridge::consume_pending_import_url)
+                    .unwrap_or_default();
+                // Always clear pending slot on native side too so cold/warm never double-fires.
+                let _ = bridge::consume_pending_import_url();
+                if !url.is_empty() {
+                    handle_web_sync_url(url);
+                }
+            });
+            let _ = win.add_event_listener_with_callback("stixk-deep-link", cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
     });
 
     let refresh_library = move || {
@@ -548,7 +611,7 @@ fn App() -> impl IntoView {
                         <span class="app-brand-name">"STIXK"</span>
                         <span class="app-brand-sub">
                             {move || if bridge::is_tauri() {
-                                "Prism v0.1.0"
+                                "Prism v0.1.1"
                             } else {
                                 tr(lang.get(), "Mobile Preview", "Pratinjau Mobile")
                             }}

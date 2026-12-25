@@ -103,6 +103,30 @@ if ".ConversionForegroundService" not in existing_services:
         },
     )
 
+# Ensure stixk://import deep-link intent-filter on MainActivity for Web -> APK sync
+for act in app.findall("activity"):
+    name = act.attrib.get(f"{{{ANDROID_NS}}}name", "")
+    if name.endswith("MainActivity"):
+        has_stixk_scheme = any(
+            d.attrib.get(f"{{{ANDROID_NS}}}scheme") == "stixk"
+            for f in act.findall("intent-filter")
+            for d in f.findall("data")
+        )
+        if not has_stixk_scheme:
+            flt = ET.SubElement(act, "intent-filter")
+            ET.SubElement(flt, "action", {f"{{{ANDROID_NS}}}name": "android.intent.action.VIEW"})
+            ET.SubElement(flt, "category", {f"{{{ANDROID_NS}}}name": "android.intent.category.DEFAULT"})
+            ET.SubElement(flt, "category", {f"{{{ANDROID_NS}}}name": "android.intent.category.BROWSABLE"})
+            ET.SubElement(
+                flt,
+                "data",
+                {
+                    f"{{{ANDROID_NS}}}scheme": "stixk",
+                    f"{{{ANDROID_NS}}}host": "import",
+                },
+            )
+        break
+
 tree.write(MANIFEST, encoding="utf-8", xml_declaration=True)
 
 # Match Android adaptive icon background to STIXK icon canvas (#0A1219) so no white rim appears.

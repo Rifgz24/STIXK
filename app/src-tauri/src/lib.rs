@@ -842,6 +842,182 @@ async fn convert_wa_to_tg_local(
     .map_err(|e| e.to_string())?
 }
 
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_params(url: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some((_, q)) = url.split_once('?') else { return map };
+    let q = q.split('#').next().unwrap_or(q);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(url_decode(k), url_decode(v));
+        }
+    }
+    map
+}
+
+fn parse_compact_indices(raw: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                let end = e.min(s.saturating_add(120));
+                for idx in s..=end {
+                    out.push(idx);
+                }
+            }
+        } else if let Ok(v) = p.parse::<usize>() {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn allowed_sync_server(server: &str) -> bool {
+    let s = server.trim();
+    s.starts_with("https://")
+        || s.starts_with("http://127.0.0.1")
+        || s.starts_with("http://localhost")
+        || s.starts_with("http://10.0.2.2")
+}
+
+fn save_extracted_wastickers(
+    root: &Path,
+    bytes: &[u8],
+    fallback_title: &str,
+    fallback_author: &str,
+) -> Result<SavedPack, String> {
+    let ex = tg_out::extract_wastickers(bytes).map_err(|e| e.to_string())?;
+    let title = ex
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| if fallback_title.trim().is_empty() { "STIXK Pack".into() } else { fallback_title.trim().into() });
+    let author = ex
+        .author
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| if fallback_author.trim().is_empty() { "STIXK".into() } else { fallback_author.trim().into() });
+    let tray = match ex.tray_png {
+        Some(t) if !t.is_empty() => t,
+        _ => convert::tray_png(&ex.stickers[0].1).map_err(|e| e.to_string())?,
+    };
+    let animated = ex.stickers.iter().any(|(_, b)| wa::is_animated_webp(b));
+    let items: Vec<(Vec<u8>, Vec<u8>, String)> = ex
+        .stickers
+        .into_iter()
+        .map(|(_, webp)| (webp, tray.clone(), String::new()))
+        .collect();
+    save_wa_pack(root, &title, "_web", &title, &author, animated, &items)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn import_synced_pack_from_web(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<SavedPack, String> {
+    let cfg = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let agent = state.http.clone();
+    let progress = state.progress.clone();
+    let root = packs_root(&app)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let params = parse_query_params(&url);
+        let sync_id = params.get("id").map(|s| s.trim()).unwrap_or("");
+        let server = params
+            .get("server")
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.server_url.trim().trim_end_matches('/'));
+        let title_hint = params.get("title").cloned().unwrap_or_default();
+        let author_hint = params
+            .get("author")
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| if cfg.default_author.trim().is_empty() { "STIXK".into() } else { cfg.default_author.clone() });
+
+        // Fast path: download the already-converted .wastickers directly from web server (<1s, zero re-encoding).
+        if !sync_id.is_empty()
+            && sync_id.len() <= 64
+            && sync_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && allowed_sync_server(server)
+        {
+            if let Ok(resp) = agent.get(&format!("{server}/api/packs/{sync_id}/download")).call() {
+                let mut buf = Vec::new();
+                if resp.into_reader().take(25 * 1024 * 1024).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    return save_extracted_wastickers(&root, &buf, &title_hint, &author_hint);
+                }
+            }
+        }
+
+        // Resilient fallback if server cache recycled on serverless: re-convert that exact TG pack slice locally.
+        if let Some(tg_link) = params.get("link").filter(|s| !s.trim().is_empty()) {
+            let idxs = params.get("indices").map(|s| parse_compact_indices(s)).unwrap_or_default();
+            let base_srv = if allowed_sync_server(server) { server.to_string() } else { cfg.server_url.trim().trim_end_matches('/').to_string() };
+            let name = link::parse_pack_name(tg_link).map_err(|e| e.to_string())?;
+            let inspected = proxy_inspect(&agent, &base_srv, &name)?;
+            let chosen: Vec<_> = if idxs.is_empty() {
+                inspected.stickers.iter().take(wa::MAX_PER_PACK).cloned().collect()
+            } else {
+                idxs.iter().filter_map(|&i| inspected.stickers.get(i).cloned()).collect()
+            };
+            if chosen.len() < wa::MIN_PER_PACK {
+                return Err("Synced pack has fewer than 3 stickers.".into());
+            }
+            let converted = par_map(&chosen, &progress, |st| {
+                let fid = if st.file_id.is_empty() { &st.preview_file_id } else { &st.file_id };
+                let raw = proxy_download_file(&agent, &base_srv, fid)?;
+                let (webp, tray, is_anim) = match st.kind.as_str() {
+                    "tgs" => {
+                        let (w, t) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
+                        (w, t, true)
+                    }
+                    "webm" => {
+                        let (w, t) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
+                        (w, t, true)
+                    }
+                    _ => {
+                        let w = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
+                        let t = convert::tray_png(&raw).map_err(|e| e.to_string())?;
+                        (w, t, false)
+                    }
+                };
+                Ok((webp, tray, st.emoji.clone(), is_anim))
+            })?;
+            let animated = converted.iter().any(|(_, _, _, a)| *a);
+            let final_title = if title_hint.trim().is_empty() { inspected.title } else { title_hint };
+            let items: Vec<_> = converted.into_iter().map(|(w, t, e, _)| (w, t, e)).collect();
+            return save_wa_pack(&root, &final_title, "_web", &final_title, &author_hint, animated, &items);
+        }
+
+        Err("Synced pack expired on server. Please convert again on the STIXK website.".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn get_pack_for_whatsapp(app: AppHandle, id: String) -> Result<SavedPack, String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
@@ -879,6 +1055,7 @@ pub fn run() {
             convert_tg_pack_local,
             convert_files_to_wa_local,
             convert_wa_to_tg_local,
+            import_synced_pack_from_web,
             get_pack_for_whatsapp,
         ])
         .run(tauri::generate_context!())
@@ -912,5 +1089,16 @@ mod tests {
         let b = sanitize_id("HotCherry", "_anim_p02");
         assert_ne!(a, b);
         assert!(a.len() <= 64 && b.len() <= 64);
+    }
+
+    #[test]
+    fn parses_deep_link_query_and_ranges() {
+        let q = parse_query_params(
+            "stixk://import?id=pk_abc123&server=https%3A%2F%2Fstixk.vercel.app&title=My%20Pack%201&indices=0-2,5",
+        );
+        assert_eq!(q.get("id").map(String::as_str), Some("pk_abc123"));
+        assert_eq!(q.get("server").map(String::as_str), Some("https://stixk.vercel.app"));
+        assert_eq!(q.get("title").map(String::as_str), Some("My Pack 1"));
+        assert_eq!(parse_compact_indices(q.get("indices").unwrap()), vec![0, 1, 2, 5]);
     }
 }

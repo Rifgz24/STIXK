@@ -1,8 +1,10 @@
-//! STIXK Web App (Leptos CSR WASM): two-way Telegram <-> WhatsApp sticker converter with EN/ID i18n.
+//! STIXK Web App (Leptos CSR WASM): two-way Telegram <-> WhatsApp sticker converter.
+//! Matches Android app's Convert-First Ready Packs flow while preserving the Tactile Die-Cut Web UI,
+//! with smart Add to WhatsApp (syncs directly to STIXK Android APK if installed, or opens latest GitHub Release).
 
 mod api;
 
-use api::{DownloadOutcome, InspectResp};
+use api::{ConvertPacksResp, DownloadOutcome, InspectResp, LaunchResult, LATEST_RELEASE_URL};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::collections::BTreeSet;
@@ -35,6 +37,10 @@ fn tr(lang: Lang, en: &'static str, id: &'static str) -> &'static str {
     }
 }
 
+fn estimated_packs(count: usize) -> usize {
+    if count < 3 { 0 } else { (count + 29) / 30 }
+}
+
 fn read_initial_dark() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
@@ -49,6 +55,24 @@ fn read_initial_lang() -> Lang {
         .and_then(|w| w.local_storage().ok().flatten())
         .and_then(|s| s.get_item("stixk-lang").ok().flatten());
     if saved.as_deref() == Some("id") { Lang::Id } else { Lang::En }
+}
+
+fn read_initial_author() -> String {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item("stixk-author").ok().flatten())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "STIXK".into())
+}
+
+fn save_author(author: &str) {
+    let trimmed = author.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = st.set_item("stixk-author", trimmed);
+    }
 }
 
 fn apply_theme(dark: bool) {
@@ -113,6 +137,134 @@ fn PlatformIcon(#[prop(into)] platform: Signal<&'static str>) -> impl IntoView {
     }
 }
 
+/// Reusable tactile Ready Packs section: instant Add to WhatsApp (syncs to APK or opens latest release)
+/// and Download .wastickers without re-converting.
+#[component]
+fn ReadyPacksPanel(
+    result: ConvertPacksResp,
+    lang: ReadSignal<Lang>,
+    sync_notice: ReadSignal<Option<String>>,
+    set_sync_notice: WriteSignal<Option<String>>,
+) -> impl IntoView {
+    let pack_count = result.packs.len();
+    let skipped = result.skipped;
+    let batch_url = result.batch_download_url.clone();
+    let batch_name = result.batch_filename.clone();
+    view! {
+        <section class="ready-packs-panel" aria-label="Converted WhatsApp packs ready to add or download">
+            <div class="ready-packs-head">
+                <div>
+                    <h2>{move || tr(lang.get(), "Ready for WhatsApp", "Siap Tambah ke WhatsApp")}</h2>
+                    <p class="field-hint">
+                        {move || tr(
+                            lang.get(),
+                            "Converted once. Tap Add to WhatsApp to sync straight into the STIXK Android app (or install the latest APK if not installed), or download .wastickers directly.",
+                            "Sudah dikonversi. Ketuk Tambah ke WhatsApp untuk sinkron langsung ke aplikasi Android STIXK (otomatis ke rilis terbaru jika belum terpasang), atau unduh .wastickers.",
+                        )}
+                    </p>
+                </div>
+                {batch_url.zip(batch_name).map(|(url, fname)| view! {
+                    <a class="btn-secondary" href=url download=fname>
+                        {move || match lang.get() {
+                            Lang::En => format!("Download All ({pack_count} packs .zip)"),
+                            Lang::Id => format!("Unduh Semua ({pack_count} pack .zip)"),
+                        }}
+                    </a>
+                })}
+            </div>
+
+            {(skipped > 0).then(|| view! {
+                <div class="status-box" role="status">
+                    <span>
+                        <span class="status-prefix">{move || tr(lang.get(), "Note:", "Catatan:")}</span>
+                        {move || match lang.get() {
+                            Lang::En => format!("{skipped} sticker(s) skipped because WhatsApp requires at least 3 stickers per type (static or animated)."),
+                            Lang::Id => format!("{skipped} stiker dilewati karena WhatsApp mewajibkan minimal 3 stiker per jenis (statis atau animasi)."),
+                        }}
+                    </span>
+                </div>
+            })}
+
+            {move || sync_notice.get().map(|msg| view! {
+                <div class="status-box" data-kind="success-wa" role="status">
+                    <span>
+                        <span class="status-prefix">{move || tr(lang.get(), "WhatsApp:", "WhatsApp:")}</span>
+                        {msg}
+                    </span>
+                    <a class="btn-secondary" href=LATEST_RELEASE_URL target="_blank" rel="noopener noreferrer">
+                        {move || tr(lang.get(), "Get Android APK", "Unduh APK Android")}
+                    </a>
+                </div>
+            })}
+
+            <div class="ready-packs-grid">
+                {result.packs.into_iter().map(|p| {
+                    let p_for_wa = p.clone();
+                    let count = p.sticker_count;
+                    let is_anim = p.animated;
+                    let author = p.author.clone();
+                    let alt_text = format!("Tray icon {}", p.title);
+                    view! {
+                        <article class="ready-pack-card">
+                            <div class="ready-pack-top">
+                                <span class="sticker-canvas">
+                                    <img src=p.tray_data_url width="74" height="74" alt=alt_text />
+                                </span>
+                                <div class="ready-pack-info">
+                                    <h3>{p.title}</h3>
+                                    <p class="mono">
+                                        {move || match lang.get() {
+                                            Lang::En => format!("{count} stickers, {}, by {author}", if is_anim { "Animated" } else { "Static" }),
+                                            Lang::Id => format!("{count} stiker, {}, oleh {author}", if is_anim { "Animasi" } else { "Statis" }),
+                                        }}
+                                    </p>
+                                </div>
+                            </div>
+                            <div class="ready-pack-actions">
+                                <button
+                                    type="button"
+                                    class="btn-primary"
+                                    data-tone="wa"
+                                    on:click=move |_| {
+                                        let l = lang.get();
+                                        match api::launch_add_to_whatsapp(&p_for_wa) {
+                                            LaunchResult::AndroidSyncTriggered => {
+                                                set_sync_notice.set(Some(
+                                                    tr(
+                                                        l,
+                                                        "Syncing pack to STIXK Android app for direct WhatsApp import. If the app is not installed, you will be redirected to the latest release.",
+                                                        "Menyinkronkan pack ke aplikasi Android STIXK untuk impor langsung ke WhatsApp. Jika belum terpasang, otomatis diarahkan ke rilis terbaru.",
+                                                    )
+                                                    .into(),
+                                                ));
+                                            }
+                                            LaunchResult::RedirectedToRelease => {
+                                                set_sync_notice.set(Some(
+                                                    tr(
+                                                        l,
+                                                        "Direct Add to WhatsApp runs through the STIXK Android app (opened latest release). On desktop or iOS, use Download .wastickers.",
+                                                        "Tambah langsung ke WhatsApp butuh aplikasi Android STIXK (halaman rilis terbaru dibuka). Di desktop/iOS, gunakan Unduh .wastickers.",
+                                                    )
+                                                    .into(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                >
+                                    {move || tr(lang.get(), "Add to WhatsApp", "Tambah ke WhatsApp")}
+                                </button>
+                                <a class="btn-secondary" href=p.download_url download=p.filename>
+                                    {move || tr(lang.get(), "Download .wastickers", "Unduh .wastickers")}
+                                </a>
+                            </div>
+                        </article>
+                    }
+                }).collect_view()}
+            </div>
+        </section>
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let (dark, set_dark) = signal(read_initial_dark());
@@ -120,25 +272,29 @@ fn App() -> impl IntoView {
     let (direction, set_direction) = signal(Direction::TgToWa);
     let (tg_mode, set_tg_mode) = signal(TgInputMode::Link);
 
+    // Shared Pack Author (persisted in localStorage, editable right on Home)
+    let (home_author, set_home_author) = signal(read_initial_author());
+
     // State: TG Link -> WA
     let (tg_link, set_tg_link) = signal(String::new());
-    let (tg_author, set_tg_author) = signal(String::from("STIXK"));
+    let (tg_title, set_tg_title) = signal(String::new());
     let (inspect_loading, set_inspect_loading) = signal(false);
     let (inspect_err, set_inspect_err) = signal(Option::<String>::None);
     let (pack, set_pack) = signal(Option::<InspectResp>::None);
     let (selected, set_selected) = signal(BTreeSet::<usize>::new());
     let (tg_converting, set_tg_converting) = signal(false);
     let (tg_convert_err, set_tg_convert_err) = signal(Option::<String>::None);
-    let (tg_outcome, set_tg_outcome) = signal(Option::<DownloadOutcome>::None);
+    let (tg_packs_res, set_tg_packs_res) = signal(Option::<ConvertPacksResp>::None);
+    let (tg_sync_notice, set_tg_sync_notice) = signal(Option::<String>::None);
 
     // State: Upload Files -> WA
     let (up_title, set_up_title) = signal(String::from("My Pack"));
-    let (up_author, set_up_author) = signal(String::from("STIXK"));
     let (up_files, set_up_files) = signal_local(Vec::<File>::new());
     let (up_drag_over, set_up_drag_over) = signal(false);
     let (up_loading, set_up_loading) = signal(false);
     let (up_err, set_up_err) = signal(Option::<String>::None);
-    let (up_outcome, set_up_outcome) = signal(Option::<DownloadOutcome>::None);
+    let (up_packs_res, set_up_packs_res) = signal(Option::<ConvertPacksResp>::None);
+    let (up_sync_notice, set_up_sync_notice) = signal(Option::<String>::None);
 
     // State: WA -> TG
     let (wa_files, set_wa_files) = signal_local(Vec::<File>::new());
@@ -183,7 +339,21 @@ fn App() -> impl IntoView {
         });
     };
 
-    let run_inspect = move |raw_link: String| {
+    let start_tg_convert = move |pack_name: String, title: String, author: String, idxs: Vec<usize>| {
+        save_author(&author);
+        set_tg_convert_err.set(None);
+        set_tg_sync_notice.set(None);
+        set_tg_converting.set(true);
+        spawn_local(async move {
+            match api::convert_tg_to_wa_packs(&pack_name, &title, &author, &idxs).await {
+                Ok(res) => set_tg_packs_res.set(Some(res)),
+                Err(msg) => set_tg_convert_err.set(Some(msg)),
+            }
+            set_tg_converting.set(false);
+        });
+    };
+
+    let run_inspect = move |raw_link: String, auto_convert: bool| {
         let l = lang.get();
         let trimmed = raw_link.trim().to_string();
         if trimmed.is_empty() {
@@ -199,14 +369,53 @@ fn App() -> impl IntoView {
         }
         set_inspect_err.set(None);
         set_tg_convert_err.set(None);
-        set_tg_outcome.set(None);
+        set_tg_sync_notice.set(None);
+        if auto_convert {
+            set_tg_packs_res.set(None);
+        }
         set_inspect_loading.set(true);
         spawn_local(async move {
             match api::inspect_telegram_pack(&trimmed).await {
                 Ok(resp) => {
-                    let all: BTreeSet<usize> = resp.stickers.iter().map(|s| s.index).collect();
-                    set_selected.set(all);
+                    let all_idxs: Vec<usize> = resp.stickers.iter().map(|s| s.index).collect();
+                    let all_set: BTreeSet<usize> = all_idxs.iter().copied().collect();
+                    set_selected.set(all_set);
+
+                    // Auto-fill Pack Name if empty or still matching previous loaded pack.
+                    let cur_title = tg_title.get_untracked();
+                    let prev_title = pack.get_untracked().map(|p| p.title);
+                    let use_title = if cur_title.trim().is_empty()
+                        || prev_title.as_deref() == Some(cur_title.as_str())
+                    {
+                        set_tg_title.set(resp.title.clone());
+                        resp.title.clone()
+                    } else {
+                        cur_title
+                    };
+
+                    let pack_name = resp.name.clone();
                     set_pack.set(Some(resp));
+                    set_inspect_loading.set(false);
+
+                    if auto_convert {
+                        if all_idxs.len() < 3 {
+                            set_tg_convert_err.set(Some(
+                                tr(
+                                    l,
+                                    "Pack has fewer than 3 stickers (WhatsApp requires at least 3).",
+                                    "Pack berisi kurang dari 3 stiker (minimal WhatsApp 3 stiker).",
+                                )
+                                .into(),
+                            ));
+                        } else {
+                            let author = {
+                                let a = home_author.get_untracked().trim().to_string();
+                                if a.is_empty() { "STIXK".into() } else { a }
+                            };
+                            start_tg_convert(pack_name, use_title, author, all_idxs);
+                        }
+                    }
+                    return;
                 }
                 Err(msg) => {
                     set_pack.set(None);
@@ -219,10 +428,10 @@ fn App() -> impl IntoView {
 
     let on_inspect_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        run_inspect(tg_link.get());
+        run_inspect(tg_link.get(), true);
     };
 
-    let on_convert_tg = move |_| {
+    let on_convert_selected_tg = move |_| {
         let l = lang.get();
         let Some(p) = pack.get() else { return };
         let idxs: Vec<usize> = selected.get().into_iter().collect();
@@ -237,18 +446,15 @@ fn App() -> impl IntoView {
             ));
             return;
         }
-        let author = tg_author.get();
-        let pack_name = p.name.clone();
-        set_tg_convert_err.set(None);
-        set_tg_outcome.set(None);
-        set_tg_converting.set(true);
-        spawn_local(async move {
-            match api::convert_tg_to_wa(&pack_name, &author, &idxs).await {
-                Ok(out) => set_tg_outcome.set(Some(out)),
-                Err(msg) => set_tg_convert_err.set(Some(msg)),
-            }
-            set_tg_converting.set(false);
-        });
+        let author = {
+            let a = home_author.get().trim().to_string();
+            if a.is_empty() { "STIXK".into() } else { a }
+        };
+        let title = {
+            let t = tg_title.get().trim().to_string();
+            if t.is_empty() { p.title.clone() } else { t }
+        };
+        start_tg_convert(p.name.clone(), title, author, idxs);
     };
 
     let on_up_files_pick = move |ev: Event| {
@@ -287,14 +493,22 @@ fn App() -> impl IntoView {
             ));
             return;
         }
-        let title = up_title.get();
-        let author = up_author.get();
+        let title = {
+            let t = up_title.get().trim().to_string();
+            if t.is_empty() { "My Pack".into() } else { t }
+        };
+        let author = {
+            let a = home_author.get().trim().to_string();
+            if a.is_empty() { "STIXK".into() } else { a }
+        };
+        save_author(&author);
         set_up_err.set(None);
-        set_up_outcome.set(None);
+        set_up_sync_notice.set(None);
+        set_up_packs_res.set(None);
         set_up_loading.set(true);
         spawn_local(async move {
-            match api::convert_files_to_wa(&title, &author, &files).await {
-                Ok(out) => set_up_outcome.set(Some(out)),
+            match api::convert_files_to_wa_packs(&title, &author, &files).await {
+                Ok(res) => set_up_packs_res.set(Some(res)),
                 Err(msg) => set_up_err.set(Some(msg)),
             }
             set_up_loading.set(false);
@@ -368,6 +582,9 @@ fn App() -> impl IntoView {
                     <a class="nav-link" href="#format-rules">
                         {move || tr(lang.get(), "Format Rules", "Aturan Format")}
                     </a>
+                    <a class="nav-link" href=LATEST_RELEASE_URL target="_blank" rel="noopener noreferrer">
+                        {move || tr(lang.get(), "Android APK", "APK Android")}
+                    </a>
                     <button
                         type="button"
                         class="theme-btn mono"
@@ -408,8 +625,8 @@ fn App() -> impl IntoView {
                             <p class="hero-lead">
                                 {move || tr(
                                     lang.get(),
-                                    "Paste a Telegram pack link or drop sticker files to export .wastickers or Telegram-ready .zip archives resized to exact platform limits.",
-                                    "Tempel tautan pack Telegram atau unggah file stiker, lalu unduh paket .wastickers atau .zip yang sudah disesuaikan ukuran dan durasinya.",
+                                    "Convert packs once into WhatsApp-ready packs, sync straight into the STIXK Android app for 1-tap Add to WhatsApp, or download .wastickers and Telegram .zip files.",
+                                    "Konversi pack sekali jadi paket siap pakai, sinkron langsung ke aplikasi Android STIXK untuk 1-tap Tambah ke WhatsApp, atau unduh file .wastickers dan .zip Telegram.",
                                 )}
                             </p>
                             <div class="format-strip" aria-label="Supported formats">
@@ -431,18 +648,16 @@ fn App() -> impl IntoView {
                                     <img src="/stixk-icon.svg" width="34" height="34" alt="" />
                                     <span>
                                         <span class="spec-stamp-title">
-                                            {move || match (lang.get(), direction.get()) {
-                                                (Lang::En, Direction::TgToWa) => "Target: WhatsApp",
-                                                (Lang::En, Direction::WaToTg) => "Target: Telegram",
-                                                (Lang::Id, Direction::TgToWa) => "Target: WhatsApp",
-                                                (Lang::Id, Direction::WaToTg) => "Target: Telegram",
+                                            {move || match direction.get() {
+                                                Direction::TgToWa => "Target: WhatsApp",
+                                                Direction::WaToTg => "Target: Telegram",
                                             }}
                                         </span>
                                         <span class="spec-stamp-sub">
                                             {move || match (lang.get(), direction.get()) {
-                                                (Lang::En, Direction::TgToWa) => "Auto-splits packs at 30 stickers",
+                                                (Lang::En, Direction::TgToWa) => "Splits into Name 1, Name 2 at 30 stickers",
                                                 (Lang::En, Direction::WaToTg) => "Ready to upload via @Stickers",
-                                                (Lang::Id, Direction::TgToWa) => "Otomatis pecah per 30 stiker",
+                                                (Lang::Id, Direction::TgToWa) => "Pecah otomatis jadi Nama 1, Nama 2 per 30",
                                                 (Lang::Id, Direction::WaToTg) => "Siap upload lewat @Stickers",
                                             }}
                                         </span>
@@ -542,7 +757,7 @@ fn App() -> impl IntoView {
                             </span>
                         </span>
                         <span class="bridge-tag mono">
-                            {move || match direction.get() { Direction::TgToWa => ".wastickers / .zip", Direction::WaToTg => ".zip (.webp / .webm)" }}
+                            {move || match direction.get() { Direction::TgToWa => "WhatsApp / .wastickers", Direction::WaToTg => ".zip (.webp / .webm)" }}
                         </span>
                     </button>
                 </section>
@@ -585,30 +800,15 @@ fn App() -> impl IntoView {
                                                 <label class="field-label" for="tg-link-input">
                                                     {move || tr(lang.get(), "Telegram pack link or short name", "Link atau nama pack Telegram")}
                                                 </label>
-                                                <div class="input-row">
-                                                    <input
-                                                        id="tg-link-input"
-                                                        type="text"
-                                                        class="text-input"
-                                                        placeholder="https://t.me/addstickers/Animals"
-                                                        prop:value=move || tg_link.get()
-                                                        on:input=move |ev| set_tg_link.set(event_target_value(&ev))
-                                                        disabled=move || inspect_loading.get()
-                                                    />
-                                                    <button
-                                                        type="submit"
-                                                        class="btn-primary"
-                                                        data-tone="tg"
-                                                        disabled=move || inspect_loading.get()
-                                                    >
-                                                        {move || match (lang.get(), inspect_loading.get()) {
-                                                            (Lang::En, true) => "Loading pack...",
-                                                            (Lang::En, false) => "Load Pack",
-                                                            (Lang::Id, true) => "Memuat pack...",
-                                                            (Lang::Id, false) => "Muat Pack",
-                                                        }}
-                                                    </button>
-                                                </div>
+                                                <input
+                                                    id="tg-link-input"
+                                                    type="text"
+                                                    class="text-input"
+                                                    placeholder="https://t.me/addstickers/Animals"
+                                                    prop:value=move || tg_link.get()
+                                                    on:input=move |ev| set_tg_link.set(event_target_value(&ev))
+                                                    disabled=move || inspect_loading.get() || tg_converting.get()
+                                                />
                                                 <p class="field-hint">
                                                     {move || tr(
                                                         lang.get(),
@@ -616,6 +816,63 @@ fn App() -> impl IntoView {
                                                         "Menerima tautan t.me/addstickers/NAMA, tg://addstickers?set=NAMA, atau nama pack publik.",
                                                     )}
                                                 </p>
+                                            </div>
+
+                                            <div class="fields-two">
+                                                <div class="field-group">
+                                                    <label class="field-label" for="tg-pack-title">
+                                                        {move || tr(lang.get(), "Pack name", "Nama pack")}
+                                                    </label>
+                                                    <input
+                                                        id="tg-pack-title"
+                                                        type="text"
+                                                        class="text-input"
+                                                        placeholder=move || tr(lang.get(), "Auto (from pack title)", "Otomatis (judul pack)")
+                                                        prop:value=move || tg_title.get()
+                                                        on:input=move |ev| set_tg_title.set(event_target_value(&ev))
+                                                        disabled=move || tg_converting.get()
+                                                    />
+                                                </div>
+                                                <div class="field-group">
+                                                    <label class="field-label" for="tg-pack-author">
+                                                        {move || tr(lang.get(), "Author", "Author")}
+                                                    </label>
+                                                    <input
+                                                        id="tg-pack-author"
+                                                        type="text"
+                                                        class="text-input"
+                                                        placeholder="STIXK"
+                                                        prop:value=move || home_author.get()
+                                                        on:input=move |ev| set_home_author.set(event_target_value(&ev))
+                                                        disabled=move || tg_converting.get()
+                                                    />
+                                                </div>
+                                            </div>
+
+                                            <div class="action-bar">
+                                                <button
+                                                    type="submit"
+                                                    class="btn-primary"
+                                                    data-tone="tg"
+                                                    disabled=move || inspect_loading.get() || tg_converting.get()
+                                                >
+                                                    {move || match (lang.get(), inspect_loading.get(), tg_converting.get()) {
+                                                        (Lang::En, true, _) => "Fetching...",
+                                                        (Lang::En, _, true) => "Converting...",
+                                                        (Lang::En, false, false) => "Fetch & Convert",
+                                                        (Lang::Id, true, _) => "Memuat...",
+                                                        (Lang::Id, _, true) => "Mengonversi...",
+                                                        (Lang::Id, false, false) => "Muat & Konversi",
+                                                    }}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn-secondary"
+                                                    disabled=move || inspect_loading.get() || tg_converting.get()
+                                                    on:click=move |_| run_inspect(tg_link.get(), false)
+                                                >
+                                                    {move || tr(lang.get(), "Pick Stickers", "Pilih Stiker")}
+                                                </button>
                                             </div>
                                         </form>
 
@@ -626,10 +883,11 @@ fn App() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class="btn-chip"
+                                                disabled=move || inspect_loading.get() || tg_converting.get()
                                                 on:click=move |_| {
                                                     let u = "https://t.me/addstickers/Animals".to_string();
                                                     set_tg_link.set(u.clone());
-                                                    run_inspect(u);
+                                                    run_inspect(u, false);
                                                 }
                                             >
                                                 {move || tr(lang.get(), "Animals (static)", "Animals (statis)")}
@@ -637,10 +895,11 @@ fn App() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class="btn-chip"
+                                                disabled=move || inspect_loading.get() || tg_converting.get()
                                                 on:click=move |_| {
                                                     let u = "https://t.me/addstickers/HotCherry".to_string();
                                                     set_tg_link.set(u.clone());
-                                                    run_inspect(u);
+                                                    run_inspect(u, false);
                                                 }
                                             >
                                                 {move || tr(lang.get(), "HotCherry (.tgs animated)", "HotCherry (animasi .tgs)")}
@@ -656,6 +915,18 @@ fn App() -> impl IntoView {
                                             </div>
                                         })}
 
+                                        {move || tg_converting.get().then(|| view! {
+                                            <div class="status-box" role="status" aria-live="polite">
+                                                <span>
+                                                    <span class="status-prefix">{move || tr(lang.get(), "Converting:", "Konversi:")}</span>
+                                                    {move || match lang.get() {
+                                                        Lang::En => format!("Converting {} stickers into ready WhatsApp packs...", selected.get().len()),
+                                                        Lang::Id => format!("Mengonversi {} stiker menjadi pack WhatsApp siap pakai...", selected.get().len()),
+                                                    }}
+                                                </span>
+                                            </div>
+                                        })}
+
                                         {move || inspect_err.get().map(|err| view! {
                                             <div class="status-box" data-kind="error" role="alert">
                                                 <span>
@@ -665,15 +936,33 @@ fn App() -> impl IntoView {
                                             </div>
                                         })}
 
+                                        {move || tg_convert_err.get().map(|err| view! {
+                                            <div class="status-box" data-kind="error" role="alert">
+                                                <span>
+                                                    <span class="status-prefix">{move || tr(lang.get(), "Error:", "Gagal:")}</span>
+                                                    {err}
+                                                </span>
+                                            </div>
+                                        })}
+
+                                        {move || tg_packs_res.get().map(|res| view! {
+                                            <ReadyPacksPanel
+                                                result=res
+                                                lang=lang
+                                                sync_notice=tg_sync_notice
+                                                set_sync_notice=set_tg_sync_notice
+                                            />
+                                        })}
+
                                         {move || match pack.get() {
-                                            None if !inspect_loading.get() => view! {
+                                            None if !inspect_loading.get() && !tg_converting.get() && tg_packs_res.get().is_none() => view! {
                                                 <div class="empty-sheet">
                                                     <h2>{move || tr(lang.get(), "Sticker sheet is empty", "Meja stiker masih kosong")}</h2>
                                                     <p>
                                                         {move || tr(
                                                             lang.get(),
-                                                            "Paste a Telegram pack link above or pick a sample pack, then select the stickers you want to export as .wastickers.",
-                                                            "Tempel tautan pack Telegram di atas atau pilih salah satu pack contoh, lalu pilih stiker yang ingin dimasukkan ke file .wastickers.",
+                                                            "Paste a Telegram pack link above, customize Pack Name & Author if needed, then click Fetch & Convert or Pick Stickers.",
+                                                            "Tempel tautan pack Telegram di atas, atur Nama Pack & Author bila perlu, lalu klik Muat & Konversi atau Pilih Stiker.",
                                                         )}
                                                     </p>
                                                 </div>
@@ -709,85 +998,39 @@ fn App() -> impl IntoView {
                                                             </div>
 
                                                             <div class="pack-toolbar">
-                                                                <div class="field-group">
-                                                                    <label class="field-label" for="wa-author">
-                                                                        {move || tr(lang.get(), "Pack author", "Nama pembuat pack")}
-                                                                    </label>
-                                                                    <input
-                                                                        id="wa-author"
-                                                                        type="text"
-                                                                        class="text-input"
-                                                                        placeholder="STIXK"
-                                                                        prop:value=move || tg_author.get()
-                                                                        on:input=move |ev| set_tg_author.set(event_target_value(&ev))
-                                                                        disabled=move || tg_converting.get()
-                                                                    />
-                                                                </div>
                                                                 <button
                                                                     type="button"
                                                                     class="btn-primary"
-                                                                    data-tone="wa"
+                                                                    data-tone="tg"
                                                                     disabled=move || tg_converting.get() || selected.get().len() < 3
-                                                                    on:click=on_convert_tg
+                                                                    on:click=on_convert_selected_tg
                                                                 >
-                                                                    {move || match (lang.get(), tg_converting.get()) {
-                                                                        (Lang::En, true) => "Converting...",
-                                                                        (Lang::En, false) => "Convert & Download for WhatsApp",
-                                                                        (Lang::Id, true) => "Mengonversi...",
-                                                                        (Lang::Id, false) => "Konversi & Unduh untuk WhatsApp",
+                                                                    {move || {
+                                                                        let n = selected.get().len();
+                                                                        let pk = estimated_packs(n);
+                                                                        if tg_converting.get() {
+                                                                            tr(lang.get(), "Converting...", "Mengonversi...").to_string()
+                                                                        } else if pk > 1 {
+                                                                            match lang.get() {
+                                                                                Lang::En => format!("Convert {n} ({pk} Packs)"),
+                                                                                Lang::Id => format!("Konversi {n} ({pk} Pack)"),
+                                                                            }
+                                                                        } else {
+                                                                            match lang.get() {
+                                                                                Lang::En => format!("Convert {n} Stickers"),
+                                                                                Lang::Id => format!("Konversi {n} Stiker"),
+                                                                            }
+                                                                        }
                                                                     }}
                                                                 </button>
                                                             </div>
                                                         </div>
 
-                                                        {move || tg_converting.get().then(|| view! {
-                                                            <div class="status-box" role="status" aria-live="polite">
-                                                                <span>
-                                                                    <span class="status-prefix">{move || tr(lang.get(), "Working:", "Proses:")}</span>
-                                                                    {move || match lang.get() {
-                                                                        Lang::En => format!("Converting {} stickers. Animated .tgs and .webm files take a few seconds.", selected.get().len()),
-                                                                        Lang::Id => format!("Mengonversi {} stiker. Stiker .tgs dan .webm membutuhkan beberapa detik.", selected.get().len()),
-                                                                    }}
-                                                                </span>
-                                                            </div>
-                                                        })}
-
-                                                        {move || tg_convert_err.get().map(|err| view! {
-                                                            <div class="status-box" data-kind="error" role="alert">
-                                                                <span>
-                                                                    <span class="status-prefix">{move || tr(lang.get(), "Error:", "Gagal:")}</span>
-                                                                    {err}
-                                                                </span>
-                                                            </div>
-                                                        })}
-
-                                                        {move || tg_outcome.get().map(|out| {
-                                                            let url = out.blob_url.clone();
-                                                            let fname = out.filename.clone();
-                                                            let out_for_msg = out.clone();
-                                                            view! {
-                                                                <div class="status-box" data-kind="success-wa" role="status">
-                                                                    <span>
-                                                                        <span class="status-prefix">{move || tr(lang.get(), "Done:", "Selesai:")}</span>
-                                                                        {move || match (lang.get(), out_for_msg.skipped > 0) {
-                                                                            (Lang::En, true) => format!("{} ({} stickers, {} pack(s), {} skipped under 3-sticker minimum)", out_for_msg.filename, out_for_msg.stickers, out_for_msg.packs, out_for_msg.skipped),
-                                                                            (Lang::En, false) => format!("{} ({} stickers in {} pack(s))", out_for_msg.filename, out_for_msg.stickers, out_for_msg.packs),
-                                                                            (Lang::Id, true) => format!("{} ({} stiker, {} pack, {} dilewati karena kurang dari 3 per jenis)", out_for_msg.filename, out_for_msg.stickers, out_for_msg.packs, out_for_msg.skipped),
-                                                                            (Lang::Id, false) => format!("{} ({} stiker dalam {} pack)", out_for_msg.filename, out_for_msg.stickers, out_for_msg.packs),
-                                                                        }}
-                                                                    </span>
-                                                                    <a class="btn-secondary" href=url download=fname>
-                                                                        {move || tr(lang.get(), "Download again", "Unduh ulang")}
-                                                                    </a>
-                                                                </div>
-                                                            }
-                                                        })}
-
                                                         <div class="selection-bar">
                                                             <span class="mono">
                                                                 {move || match lang.get() {
-                                                                    Lang::En => format!("Selected: {} / {} stickers (packs above 30 split automatically)", selected.get().len(), all_count),
-                                                                    Lang::Id => format!("Terpilih: {} / {} stiker (lebih dari 30 otomatis dipecah jadi beberapa pack)", selected.get().len(), all_count),
+                                                                    Lang::En => format!("Selected: {} / {} stickers (splits into Name 1, Name 2 above 30)", selected.get().len(), all_count),
+                                                                    Lang::Id => format!("Terpilih: {} / {} stiker (di atas 30 dipecah jadi Nama 1, Nama 2)", selected.get().len(), all_count),
                                                                 }}
                                                             </span>
                                                             <div class="selection-actions">
@@ -796,7 +1039,7 @@ fn App() -> impl IntoView {
                                                                     class="btn-secondary"
                                                                     on:click=move |_| set_selected.set(all_indices.clone())
                                                                 >
-                                                                    {move || tr(lang.get(), "Select all", "Pilih semua")}
+                                                                    {move || format!("{} ({all_count})", tr(lang.get(), "All", "Semua"))}
                                                                 </button>
                                                                 {(all_count > 30).then(|| view! {
                                                                     <button
@@ -804,7 +1047,7 @@ fn App() -> impl IntoView {
                                                                         class="btn-secondary"
                                                                         on:click=move |_| set_selected.set(first_30.clone())
                                                                     >
-                                                                        {move || tr(lang.get(), "First 30", "Pilih 30 pertama")}
+                                                                        {move || tr(lang.get(), "First 30", "30 Pertama")}
                                                                     </button>
                                                                 })}
                                                                 <button
@@ -906,7 +1149,7 @@ fn App() -> impl IntoView {
                                         <div class="fields-two">
                                             <div class="field-group">
                                                 <label class="field-label" for="up-pack-title">
-                                                    {move || tr(lang.get(), "WhatsApp pack title", "Nama pack WhatsApp")}
+                                                    {move || tr(lang.get(), "Pack name", "Nama pack")}
                                                 </label>
                                                 <input
                                                     id="up-pack-title"
@@ -919,15 +1162,15 @@ fn App() -> impl IntoView {
                                             </div>
                                             <div class="field-group">
                                                 <label class="field-label" for="up-pack-author">
-                                                    {move || tr(lang.get(), "Pack author", "Pembuat pack")}
+                                                    {move || tr(lang.get(), "Author", "Author")}
                                                 </label>
                                                 <input
                                                     id="up-pack-author"
                                                     type="text"
                                                     class="text-input"
                                                     placeholder="STIXK"
-                                                    prop:value=move || up_author.get()
-                                                    on:input=move |ev| set_up_author.set(event_target_value(&ev))
+                                                    prop:value=move || home_author.get()
+                                                    on:input=move |ev| set_home_author.set(event_target_value(&ev))
                                                 />
                                             </div>
                                         </div>
@@ -978,7 +1221,7 @@ fn App() -> impl IntoView {
                                             <div class="status-box" role="status" aria-live="polite">
                                                 <span>
                                                     <span class="status-prefix">{move || tr(lang.get(), "Working:", "Proses:")}</span>
-                                                    {move || tr(lang.get(), "Building .wastickers package...", "Mengonversi file menjadi paket .wastickers...")}
+                                                    {move || tr(lang.get(), "Converting files into ready WhatsApp packs...", "Mengonversi file menjadi pack WhatsApp siap pakai...")}
                                                 </span>
                                             </div>
                                         })}
@@ -992,50 +1235,52 @@ fn App() -> impl IntoView {
                                             </div>
                                         })}
 
-                                        {move || up_outcome.get().map(|out| {
-                                            let url = out.blob_url.clone();
-                                            let fname = out.filename.clone();
-                                            let out_c = out.clone();
-                                            view! {
-                                                <div class="status-box" data-kind="success-wa" role="status">
-                                                    <span>
-                                                        <span class="status-prefix">{move || tr(lang.get(), "Done:", "Selesai:")}</span>
-                                                        {move || match lang.get() {
-                                                            Lang::En => format!("{} ({} stickers in {} pack(s))", out_c.filename, out_c.stickers, out_c.packs),
-                                                            Lang::Id => format!("{} ({} stiker dalam {} pack)", out_c.filename, out_c.stickers, out_c.packs),
-                                                        }}
-                                                    </span>
-                                                    <a class="btn-secondary" href=url download=fname>
-                                                        {move || tr(lang.get(), "Download again", "Unduh ulang")}
-                                                    </a>
-                                                </div>
-                                            }
-                                        })}
-
                                         <div class="action-bar">
                                             <button
                                                 type="button"
                                                 class="btn-primary"
-                                                data-tone="wa"
+                                                data-tone="tg"
                                                 disabled=move || up_loading.get() || up_files.get().len() < 3
                                                 on:click=on_convert_files_to_wa
                                             >
-                                                {move || match (lang.get(), up_loading.get()) {
-                                                    (Lang::En, true) => "Converting...",
-                                                    (Lang::En, false) => "Build WhatsApp Pack (.wastickers)",
-                                                    (Lang::Id, true) => "Mengonversi...",
-                                                    (Lang::Id, false) => "Buat Pack WhatsApp (.wastickers)",
+                                                {move || {
+                                                    let n = up_files.get().len();
+                                                    let pk = estimated_packs(n);
+                                                    if up_loading.get() {
+                                                        tr(lang.get(), "Converting...", "Mengonversi...").to_string()
+                                                    } else if pk > 1 {
+                                                        match lang.get() {
+                                                            Lang::En => format!("Convert {n} Files ({pk} Packs)"),
+                                                            Lang::Id => format!("Konversi {n} File ({pk} Pack)"),
+                                                        }
+                                                    } else {
+                                                        tr(lang.get(), "Convert to Packs", "Konversi ke Pack").to_string()
+                                                    }
                                                 }}
                                             </button>
                                             <button
                                                 type="button"
                                                 class="btn-secondary"
                                                 disabled=move || up_files.get().is_empty() || up_loading.get()
-                                                on:click=move |_| { set_up_files.set(Vec::new()); set_up_err.set(None); set_up_outcome.set(None); }
+                                                on:click=move |_| {
+                                                    set_up_files.set(Vec::new());
+                                                    set_up_err.set(None);
+                                                    set_up_packs_res.set(None);
+                                                    set_up_sync_notice.set(None);
+                                                }
                                             >
                                                 {move || tr(lang.get(), "Clear list", "Kosongkan daftar")}
                                             </button>
                                         </div>
+
+                                        {move || up_packs_res.get().map(|res| view! {
+                                            <ReadyPacksPanel
+                                                result=res
+                                                lang=lang
+                                                sync_notice=up_sync_notice
+                                                set_sync_notice=set_up_sync_notice
+                                            />
+                                        })}
                                     }.into_any(),
                                 }}
                             </div>
@@ -1206,12 +1451,12 @@ fn App() -> impl IntoView {
                             )}
                         </p>
                         <div class="workflow-box">
-                            <h3>{move || tr(lang.get(), "Web vs Android APK Workflow", "Alur Web vs APK Android")}</h3>
+                            <h3>{move || tr(lang.get(), "Web + Android App Sync", "Sinkronisasi Web + APK Android")}</h3>
                             <p>
                                 {move || tr(
                                     lang.get(),
-                                    "The web app exports .wastickers or .zip archives (open .wastickers with Sticker Maker on Android or iOS). The STIXK Android APK imports packs directly into WhatsApp via its built-in ContentProvider.",
-                                    "Di web, hasil selalu berupa .wastickers atau .zip (dibuka lewat Sticker Maker di Android/iOS). Aplikasi Android STIXK mengimpor pack langsung ke WhatsApp lewat ContentProvider bawaan.",
+                                    "Tap Add to WhatsApp on any converted pack: on Android with STIXK installed, the pack syncs straight to the app and opens WhatsApp automatically. Without the app, you are sent to the latest APK release, or download .wastickers directly.",
+                                    "Ketuk Tambah ke WhatsApp di pack yang sudah jadi: di Android dengan STIXK terpasang, pack langsung tersinkron ke aplikasi dan membuka dialog WhatsApp. Jika belum terpasang, otomatis diarahkan ke rilis APK terbaru, atau unduh .wastickers.",
                                 )}
                             </p>
                         </div>

@@ -103,6 +103,30 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "StixkAndroid"], js_name = stopBackgroundConvert, catch)]
     fn android_stop_bg() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "StixkAndroid"], js_name = consumePendingImportUrl, catch)]
+    fn android_consume_import_url() -> Result<String, JsValue>;
+}
+
+pub fn consume_pending_import_url() -> Option<String> {
+    if !has_android_bridge() {
+        return None;
+    }
+    android_consume_import_url()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub async fn import_synced_pack_from_web(url: &str) -> Result<SavedPack, String> {
+    if is_tauri() {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            url: &'a str,
+        }
+        return tauri_call::<_, SavedPack>("import_synced_pack_from_web", &Args { url }).await;
+    }
+    Err("Web-to-APK sync only runs inside the STIXK Android app.".into())
 }
 
 pub fn start_bg_convert(title: &str, total: usize) {

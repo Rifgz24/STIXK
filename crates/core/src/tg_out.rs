@@ -19,6 +19,7 @@ const MAX_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 pub struct ExtractedWaPack {
     pub title: Option<String>,
     pub author: Option<String>,
+    pub tray_png: Option<Vec<u8>>,
     pub stickers: Vec<(String, Vec<u8>)>,
 }
 
@@ -66,6 +67,7 @@ pub fn extract_wastickers(bytes: &[u8]) -> Result<ExtractedWaPack> {
     }
     let mut title = None;
     let mut author = None;
+    let mut tray_png = None;
     let mut stickers = Vec::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
@@ -83,6 +85,8 @@ pub fn extract_wastickers(bytes: &[u8]) -> Result<ExtractedWaPack> {
             title = Some(String::from_utf8_lossy(&buf).trim().to_string());
         } else if lower == "author.txt" {
             author = Some(String::from_utf8_lossy(&buf).trim().to_string());
+        } else if lower.ends_with(".png") && tray_png.is_none() {
+            tray_png = Some(buf);
         } else if lower.ends_with(".webp") && lower != "tray.webp" {
             stickers.push((raw_name, buf));
         }
@@ -91,7 +95,7 @@ pub fn extract_wastickers(bytes: &[u8]) -> Result<ExtractedWaPack> {
     if stickers.is_empty() {
         return Err(Error::Pack("tidak ada file .webp stiker di dalam .wastickers".into()));
     }
-    Ok(ExtractedWaPack { title, author, stickers })
+    Ok(ExtractedWaPack { title, author, tray_png, stickers })
 }
 
 fn numeric_key(name: &str) -> u64 {

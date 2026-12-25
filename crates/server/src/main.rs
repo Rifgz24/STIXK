@@ -7,14 +7,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{hash_map::RandomState, HashMap},
+    hash::{BuildHasher, Hasher},
     io::{Cursor, Write},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use stixk_core::{
     animated, convert, link,
@@ -30,8 +35,26 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHED_FILES: usize = 400;
+const MAX_CACHED_PACKS: usize = 60;
 const MAX_UPLOAD_BYTES: usize = 60 * 1024 * 1024;
 const MAX_UPLOAD_FILES: usize = 60;
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_sync_id(prefix: &str) -> String {
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(seq);
+    h.write_u64(nanos);
+    format!("{prefix}_{:012x}{:04x}", h.finish() & 0xffff_ffff_ffff, seq & 0xffff)
+}
+
+struct StoredWebPack {
+    filename: String,
+    mime: &'static str,
+    bytes: Arc<Vec<u8>>,
+}
 
 struct CacheEntry<T> {
     at: Instant,
@@ -42,6 +65,7 @@ struct CacheEntry<T> {
 struct Cache {
     sets: HashMap<String, CacheEntry<Arc<StickerSet>>>,
     files: HashMap<String, CacheEntry<Arc<Vec<u8>>>>,
+    packs: HashMap<String, CacheEntry<StoredWebPack>>,
 }
 
 struct AppState {
@@ -106,6 +130,44 @@ impl AppState {
             .insert(file_id.to_string(), CacheEntry { at: Instant::now(), val: bytes.clone() });
         Ok(bytes)
     }
+
+    fn put_pack(&self, id: String, filename: String, mime: &'static str, bytes: Vec<u8>) {
+        let mut c = self.cache.lock().unwrap();
+        if c.packs.len() >= MAX_CACHED_PACKS {
+            c.packs.retain(|_, v| v.at.elapsed() < CACHE_TTL);
+            if c.packs.len() >= MAX_CACHED_PACKS {
+                c.packs.clear();
+            }
+        }
+        c.packs.insert(
+            id,
+            CacheEntry {
+                at: Instant::now(),
+                val: StoredWebPack { filename, mime, bytes: Arc::new(bytes) },
+            },
+        );
+    }
+
+    fn get_pack(&self, id: &str) -> Result<(String, &'static str, Arc<Vec<u8>>), ApiErr> {
+        if !valid_sync_id(id) {
+            return Err(ApiErr::bad("ID pack tidak valid"));
+        }
+        let mut c = self.cache.lock().unwrap();
+        if let Some(e) = c.packs.get(id) {
+            if e.at.elapsed() < CACHE_TTL {
+                return Ok((e.val.filename.clone(), e.val.mime, e.val.bytes.clone()));
+            }
+        }
+        c.packs.retain(|_, v| v.at.elapsed() < CACHE_TTL);
+        Err(ApiErr::new(
+            StatusCode::NOT_FOUND,
+            "Pack sudah kedaluwarsa di server. Konversi ulang lalu coba lagi.",
+        ))
+    }
+}
+
+fn valid_sync_id(id: &str) -> bool {
+    (6..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn valid_file_id(id: &str) -> bool {
@@ -184,14 +246,84 @@ struct InspectResp {
 #[derive(Deserialize)]
 struct TgToWaReq {
     link: String,
+    title: Option<String>,
     author: Option<String>,
     indices: Option<Vec<usize>>,
+}
+
+#[derive(Serialize)]
+struct WebReadyPack {
+    id: String,
+    title: String,
+    author: String,
+    sticker_count: usize,
+    animated: bool,
+    tray_data_url: String,
+    filename: String,
+    download_url: String,
+    tg_link: Option<String>,
+    tg_indices: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConvertPacksResp {
+    packs: Vec<WebReadyPack>,
+    skipped: usize,
+    batch_download_url: Option<String>,
+    batch_filename: Option<String>,
 }
 
 struct WaItem {
     webp: Vec<u8>,
     tray: Vec<u8>,
     animated: bool,
+    src_index: Option<usize>,
+}
+
+/// Split stickers into balanced WhatsApp-valid chunks of 3..=30 stickers so the tail never drops below 3.
+fn split_wa_chunks<T>(items: &[T]) -> Vec<&[T]> {
+    let n = items.len();
+    if n <= wa::MAX_PER_PACK {
+        return vec![items];
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while n - pos > wa::MAX_PER_PACK {
+        let rem_after = n - (pos + wa::MAX_PER_PACK);
+        let take = if rem_after > 0 && rem_after < wa::MIN_PER_PACK {
+            wa::MAX_PER_PACK - (wa::MIN_PER_PACK - rem_after)
+        } else {
+            wa::MAX_PER_PACK
+        };
+        out.push(&items[pos..pos + take]);
+        pos += take;
+    }
+    if pos < n {
+        out.push(&items[pos..]);
+    }
+    out
+}
+
+fn compact_indices(chunk: &[WaItem]) -> Option<String> {
+    let mut nums: Vec<usize> = chunk.iter().filter_map(|i| i.src_index).collect();
+    if nums.is_empty() {
+        return None;
+    }
+    nums.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut start = nums[0];
+    let mut prev = nums[0];
+    for &n in &nums[1..] {
+        if n == prev + 1 {
+            prev = n;
+        } else {
+            ranges.push(if start == prev { format!("{start}") } else { format!("{start}-{prev}") });
+            start = n;
+            prev = n;
+        }
+    }
+    ranges.push(if start == prev { format!("{start}") } else { format!("{start}-{prev}") });
+    Some(ranges.join(","))
 }
 
 // --- Parallel helper ---
@@ -239,7 +371,7 @@ fn build_wa_response(base_name: &str, title: &str, author: &str, items: Vec<WaIt
             skipped += group.len();
             return Ok(());
         }
-        let chunks: Vec<_> = group.chunks(wa::MAX_PER_PACK).collect();
+        let chunks = split_wa_chunks(group);
         let multi = chunks.len() > 1;
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let ptitle = if multi { format!("{title} {}", idx + 1) } else { title.to_string() };
@@ -293,6 +425,96 @@ fn build_wa_response(base_name: &str, title: &str, author: &str, items: Vec<WaIt
     Ok(download_response(filename, mime, body, pack_count, total_stickers, skipped))
 }
 
+fn build_wa_packs_json(
+    st: &AppState,
+    base_name: &str,
+    title: &str,
+    author: &str,
+    tg_link: Option<&str>,
+    items: Vec<WaItem>,
+) -> Result<ConvertPacksResp, ApiErr> {
+    let (anims, statics): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.animated);
+    let mut ready: Vec<WebReadyPack> = Vec::new();
+    let mut raw_built: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut skipped = 0usize;
+
+    let mut emit = |group: &[WaItem], is_anim: bool, suffix: &str| -> Result<(), ApiErr> {
+        if group.is_empty() {
+            return Ok(());
+        }
+        if group.len() < wa::MIN_PER_PACK {
+            skipped += group.len();
+            return Ok(());
+        }
+        let chunks = split_wa_chunks(group);
+        let multi = chunks.len() > 1;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let ptitle = if multi { format!("{title} {}", idx + 1) } else { title.to_string() };
+            let tray = chunk[0].tray.clone();
+            let pack = Pack {
+                title: ptitle.clone(),
+                author: author.to_string(),
+                tray_png: tray.clone(),
+                stickers: chunk.iter().map(|i| i.webp.clone()).collect(),
+            };
+            let bytes = pack.to_wastickers().map_err(ApiErr::from_core)?;
+            let fname = if multi {
+                format!("{base_name}{suffix}-{}.wastickers", idx + 1)
+            } else {
+                format!("{base_name}{suffix}.wastickers")
+            };
+            let sync_id = next_sync_id("pk");
+            st.put_pack(sync_id.clone(), fname.clone(), "application/octet-stream", bytes.clone());
+            raw_built.push((fname.clone(), bytes));
+            ready.push(WebReadyPack {
+                download_url: format!("/api/packs/{sync_id}/download"),
+                id: sync_id,
+                title: ptitle,
+                author: author.to_string(),
+                sticker_count: chunk.len(),
+                animated: is_anim,
+                tray_data_url: format!("data:image/png;base64,{}", B64.encode(&tray)),
+                filename: fname,
+                tg_link: tg_link.map(str::to_string),
+                tg_indices: compact_indices(chunk),
+            });
+        }
+        Ok(())
+    };
+
+    let both = !statics.is_empty() && !anims.is_empty();
+    emit(&statics, false, if both { "-static" } else { "" })?;
+    emit(&anims, true, if both { "-anim" } else { "" })?;
+
+    if ready.is_empty() {
+        return Err(ApiErr::bad(format!(
+            "WhatsApp requires at least {} stickers per type (static or animated) in a pack.",
+            wa::MIN_PER_PACK
+        )));
+    }
+
+    let (batch_download_url, batch_filename) = if raw_built.len() > 1 {
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        for (f, b) in &raw_built {
+            z.start_file(f, opts).map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            z.write_all(b).map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        let zip_bytes = z
+            .finish()
+            .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .into_inner();
+        let batch_id = next_sync_id("batch");
+        let bname = format!("{base_name}-wa-packs.zip");
+        st.put_pack(batch_id.clone(), bname.clone(), "application/zip", zip_bytes);
+        (Some(format!("/api/packs/{batch_id}/download")), Some(bname))
+    } else {
+        (None, None)
+    };
+
+    Ok(ConvertPacksResp { packs: ready, skipped, batch_download_url, batch_filename })
+}
+
 fn download_response(
     filename: String,
     mime: &'static str,
@@ -324,15 +546,15 @@ fn convert_uploaded_to_wa(name: &str, bytes: &[u8]) -> Result<WaItem, ApiErr> {
 
     if is_gzip {
         let (webp, tray) = animated::tgs_to_wa(bytes).map_err(ApiErr::from_core)?;
-        return Ok(WaItem { webp, tray, animated: true });
+        return Ok(WaItem { webp, tray, animated: true, src_index: None });
     }
     if is_ebml {
         let (webp, tray) = video::webm_to_wa(bytes).map_err(ApiErr::from_core)?;
-        return Ok(WaItem { webp, tray, animated: true });
+        return Ok(WaItem { webp, tray, animated: true, src_index: None });
     }
     if is_gif {
         let (webp, tray) = tg_out::gif_to_wa(bytes).map_err(ApiErr::from_core)?;
-        return Ok(WaItem { webp, tray, animated: true });
+        return Ok(WaItem { webp, tray, animated: true, src_index: None });
     }
     if wa::is_animated_webp(bytes) {
         let dec = webp_animation::Decoder::new(bytes)
@@ -365,12 +587,12 @@ fn convert_uploaded_to_wa(name: &str, bytes: &[u8]) -> Result<WaItem, ApiErr> {
         let tray = convert::tray_from_image(&image::DynamicImage::ImageRgba8(first)).map_err(ApiErr::from_core)?;
         let frames = animated::Frames { rgba, fps, size: wa::SIZE };
         let webp = animated::frames_to_wa_webp(&frames).map_err(ApiErr::from_core)?;
-        return Ok(WaItem { webp, tray, animated: true });
+        return Ok(WaItem { webp, tray, animated: true, src_index: None });
     }
 
     let webp = convert::static_to_wa(bytes).map_err(ApiErr::from_core)?;
     let tray = convert::tray_png(bytes).map_err(ApiErr::from_core)?;
-    Ok(WaItem { webp, tray, animated: false })
+    Ok(WaItem { webp, tray, animated: false, src_index: None })
 }
 
 fn fit_512(img: &image::RgbaImage) -> image::RgbaImage {
@@ -470,8 +692,50 @@ async fn tg_file(State(st): State<Arc<AppState>>, Path(file_id): Path<String>) -
     Ok(resp)
 }
 
+fn convert_tg_items(
+    st: &AppState,
+    name: &str,
+    indices: Option<&[usize]>,
+) -> Result<(Arc<StickerSet>, Vec<WaItem>), ApiErr> {
+    let set = st.get_set(name)?;
+    if !set.sticker_type.is_empty() && set.sticker_type != "regular" {
+        return Err(ApiErr::bad(format!("Tipe pack '{}' belum didukung.", set.sticker_type)));
+    }
+    let chosen: Vec<(usize, &stixk_core::telegram::Sticker)> = match indices {
+        Some(idxs) if !idxs.is_empty() => idxs
+            .iter()
+            .filter_map(|&i| set.stickers.get(i).map(|s| (i, s)))
+            .collect(),
+        _ => set.stickers.iter().enumerate().collect(),
+    };
+    if chosen.is_empty() {
+        return Err(ApiErr::bad("Pilih minimal 3 stiker untuk dikonversi."));
+    }
+    let items = par_map(&chosen, |(idx, s)| {
+        let raw = st.download_file(&s.file_id)?;
+        match s.kind() {
+            Kind::Static => Ok(WaItem {
+                webp: convert::static_to_wa(&raw).map_err(ApiErr::from_core)?,
+                tray: convert::tray_png(&raw).map_err(ApiErr::from_core)?,
+                animated: false,
+                src_index: Some(*idx),
+            }),
+            Kind::Animated => {
+                let (webp, tray) = animated::tgs_to_wa(&raw).map_err(ApiErr::from_core)?;
+                Ok(WaItem { webp, tray, animated: true, src_index: Some(*idx) })
+            }
+            Kind::Video => {
+                let (webp, tray) = video::webm_to_wa(&raw).map_err(ApiErr::from_core)?;
+                Ok(WaItem { webp, tray, animated: true, src_index: Some(*idx) })
+            }
+        }
+    })?;
+    Ok((set, items))
+}
+
 async fn convert_tg_to_wa(State(st): State<Arc<AppState>>, Json(req): Json<TgToWaReq>) -> Result<Response, ApiErr> {
     let name = link::parse_pack_name(&req.link).map_err(ApiErr::from_core)?;
+    let custom_title = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(64).collect::<String>());
     let author = req
         .author
         .as_deref()
@@ -483,46 +747,57 @@ async fn convert_tg_to_wa(State(st): State<Arc<AppState>>, Json(req): Json<TgToW
         .collect::<String>();
 
     tokio::task::spawn_blocking(move || {
-        let set = st.get_set(&name)?;
-        if !set.sticker_type.is_empty() && set.sticker_type != "regular" {
-            return Err(ApiErr::bad(format!("Tipe pack '{}' belum didukung.", set.sticker_type)));
-        }
-        let chosen: Vec<_> = match req.indices {
-            Some(ref idxs) if !idxs.is_empty() => idxs
-                .iter()
-                .filter_map(|&i| set.stickers.get(i))
-                .collect(),
-            _ => set.stickers.iter().collect(),
-        };
-        if chosen.is_empty() {
-            return Err(ApiErr::bad("Pilih minimal 3 stiker untuk dikonversi."));
-        }
-        let items = par_map(&chosen, |s| {
-            let raw = st.download_file(&s.file_id)?;
-            match s.kind() {
-                Kind::Static => Ok(WaItem {
-                    webp: convert::static_to_wa(&raw).map_err(ApiErr::from_core)?,
-                    tray: convert::tray_png(&raw).map_err(ApiErr::from_core)?,
-                    animated: false,
-                }),
-                Kind::Animated => {
-                    let (webp, tray) = animated::tgs_to_wa(&raw).map_err(ApiErr::from_core)?;
-                    Ok(WaItem { webp, tray, animated: true })
-                }
-                Kind::Video => {
-                    let (webp, tray) = video::webm_to_wa(&raw).map_err(ApiErr::from_core)?;
-                    Ok(WaItem { webp, tray, animated: true })
-                }
-            }
-        })?;
-        let base = sanitize_filename(&set.name);
-        build_wa_response(&base, &set.title, &author, items)
+        let (set, items) = convert_tg_items(&st, &name, req.indices.as_deref())?;
+        let final_title = custom_title.as_deref().unwrap_or(&set.title);
+        let base = sanitize_filename(final_title);
+        build_wa_response(&base, final_title, &author, items)
     })
     .await
     .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
-async fn convert_files_to_wa(mut mp: Multipart) -> Result<Response, ApiErr> {
+async fn convert_tg_to_wa_packs(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<TgToWaReq>,
+) -> Result<Json<ConvertPacksResp>, ApiErr> {
+    let name = link::parse_pack_name(&req.link).map_err(ApiErr::from_core)?;
+    let custom_title = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(64).collect::<String>());
+    let author = req
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("STIXK")
+        .chars()
+        .take(64)
+        .collect::<String>();
+
+    let resp = tokio::task::spawn_blocking(move || {
+        let (set, items) = convert_tg_items(&st, &name, req.indices.as_deref())?;
+        let final_title = custom_title.as_deref().unwrap_or(&set.title);
+        let base = sanitize_filename(final_title);
+        build_wa_packs_json(&st, &base, final_title, &author, Some(&set.name), items)
+    })
+    .await
+    .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(resp))
+}
+
+async fn download_synced_pack(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Response, ApiErr> {
+    let (filename, mime, bytes) = st.get_pack(&id)?;
+    let mut resp = Response::new(axum::body::Body::from(bytes.as_ref().clone()));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&filename) {
+        h.insert(HeaderName::from_static("x-stixk-filename"), v);
+    }
+    Ok(resp)
+}
+
+async fn parse_upload_mp(mut mp: Multipart) -> Result<(String, String, Vec<(String, Vec<u8>)>), ApiErr> {
     let mut title = String::from("STIXK Pack");
     let mut author = String::from("STIXK");
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -564,7 +839,11 @@ async fn convert_files_to_wa(mut mp: Multipart) -> Result<Response, ApiErr> {
             wa::MIN_PER_PACK
         )));
     }
+    Ok((title, author, files))
+}
 
+async fn convert_files_to_wa(mp: Multipart) -> Result<Response, ApiErr> {
+    let (title, author, files) = parse_upload_mp(mp).await?;
     tokio::task::spawn_blocking(move || {
         let items = par_map(&files, |(name, bytes)| convert_uploaded_to_wa(name, bytes))?;
         let base = sanitize_filename(&title);
@@ -572,6 +851,21 @@ async fn convert_files_to_wa(mut mp: Multipart) -> Result<Response, ApiErr> {
     })
     .await
     .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+async fn convert_files_to_wa_packs(
+    State(st): State<Arc<AppState>>,
+    mp: Multipart,
+) -> Result<Json<ConvertPacksResp>, ApiErr> {
+    let (title, author, files) = parse_upload_mp(mp).await?;
+    let resp = tokio::task::spawn_blocking(move || {
+        let items = par_map(&files, |(name, bytes)| convert_uploaded_to_wa(name, bytes))?;
+        let base = sanitize_filename(&title);
+        build_wa_packs_json(&st, &base, &title, &author, None, items)
+    })
+    .await
+    .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(resp))
 }
 
 async fn convert_wa_to_tg(mut mp: Multipart) -> Result<Response, ApiErr> {
@@ -640,8 +934,11 @@ fn build_router(state: Arc<AppState>, web_dir: PathBuf, assets_dir: PathBuf) -> 
         .route("/tg/inspect", post(tg_inspect))
         .route("/tg/file/{file_id}", get(tg_file))
         .route("/convert/tg-to-wa", post(convert_tg_to_wa))
+        .route("/convert/tg-to-wa-packs", post(convert_tg_to_wa_packs))
         .route("/convert/files-to-wa", post(convert_files_to_wa))
+        .route("/convert/files-to-wa-packs", post(convert_files_to_wa_packs))
         .route("/convert/wa-to-tg", post(convert_wa_to_tg))
+        .route("/packs/{id}/download", get(download_synced_pack))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);
 

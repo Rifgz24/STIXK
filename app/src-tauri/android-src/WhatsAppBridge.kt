@@ -12,7 +12,10 @@ import java.io.File
  * Exposed to WebView as `window.StixkAndroid`.
  * Fires WhatsApp ENABLE_STICKER_PACK intent, Android Share sheet, and background conversion service.
  */
-class WhatsAppBridge(private val activity: Activity) {
+class WhatsAppBridge(private val activity: MainActivity) {
+
+    @JavascriptInterface
+    fun consumePendingImportUrl(): String = activity.consumePendingImportUrl()
 
     @JavascriptInterface
     fun startBackgroundConvert(title: String, total: Int) {

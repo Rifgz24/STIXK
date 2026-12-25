@@ -33,6 +33,9 @@ web-sys = { version = "0.3", features = [
     "DragEvent",
     "Event",
     "MediaQueryList",
+    "Navigator",
+    "Location",
+    "VisibilityState",
 ] }
 
 [profile.release]
