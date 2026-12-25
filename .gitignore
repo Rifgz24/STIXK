@@ -1,0 +1,6 @@
+/target
+/web/target
+/web/dist
+.env
+*.wastickers
+/out

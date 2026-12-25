@@ -1,0 +1,9 @@
+[package]
+name = "stixk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+stixk-core = { path = "../core", features = ["telegram", "animated"] }
+clap = { version = "4", features = ["derive"] }
+dotenvy = "0.15.7"

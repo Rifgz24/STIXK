@@ -1,0 +1,41 @@
+[workspace]
+
+[package]
+name = "stixk-web"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlAnchorElement",
+    "Storage",
+    "File",
+    "FileList",
+    "FormData",
+    "Headers",
+    "Request",
+    "RequestInit",
+    "Response",
+    "Blob",
+    "Url",
+    "DataTransfer",
+    "DragEvent",
+    "Event",
+    "MediaQueryList",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

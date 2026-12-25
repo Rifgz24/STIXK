@@ -1,0 +1,16 @@
+[package]
+name = "stixk-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+stixk-core = { path = "../core", features = ["telegram", "animated"] }
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false }
+dotenvy = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+webp-animation = "0.10"
