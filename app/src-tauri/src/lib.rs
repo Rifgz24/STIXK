@@ -1,7 +1,7 @@
 //! Native Tauri 2 backend (Android & Desktop) for STIXK.
-//! Runs `stixk-core` conversions locally on device, persists sticker packs for Android
-//! WhatsApp `StickerContentProvider`, and fetches Telegram packs via the configured
-//! STIXK proxy server (default) or an optional personal Bot Token.
+//! Runs `stixk-core` conversions locally on device in parallel, reports live progress,
+//! persists sticker packs for Android WhatsApp `StickerContentProvider`, and fetches
+//! Telegram packs via the configured STIXK proxy server (default) or an optional personal Bot Token.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
@@ -9,8 +9,11 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use stixk_core::{
     animated, convert, link,
@@ -20,7 +23,7 @@ use stixk_core::{
 };
 use tauri::{AppHandle, Manager, State};
 
-/// Optional compile-time default proxy server URL (injected via `STIXK_DEFAULT_SERVER_URL`).
+/// Compile-time default proxy server URL (injected via `STIXK_DEFAULT_SERVER_URL`).
 const DEFAULT_SERVER_URL: &str = match option_env!("STIXK_DEFAULT_SERVER_URL") {
     Some(s) => s,
     None => "",
@@ -114,14 +117,58 @@ pub struct TgZipResult {
     pub blob_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProgressSnapshot {
+    pub done: usize,
+    pub total: usize,
+    pub active: bool,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct FilePayload {
     pub name: String,
     pub bytes: Vec<u8>,
 }
 
+struct ProgressTracker {
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl ProgressTracker {
+    fn new() -> Self {
+        Self { done: AtomicUsize::new(0), total: AtomicUsize::new(0) }
+    }
+    fn start(&self, total: usize) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+    fn inc(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+    fn finish(&self) {
+        self.total.store(0, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+    }
+    fn snapshot(&self) -> ProgressSnapshot {
+        let total = self.total.load(Ordering::Relaxed);
+        let done = self.done.load(Ordering::Relaxed).min(total);
+        ProgressSnapshot { done, total, active: total > 0 }
+    }
+}
+
 struct AppState {
     settings: Mutex<AppSettings>,
+    http: ureq::Agent,
+    progress: Arc<ProgressTracker>,
+}
+
+fn build_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(25))
+        .timeout_write(Duration::from_secs(15))
+        .build()
 }
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -304,7 +351,7 @@ fn convert_any_to_wa(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, bool
         }
         let span = (last_ts - first_ts.unwrap_or(0)).max(1) as f64;
         let fps = ((rgba.len() as f64 * 1000.0) / span).clamp(1.0, 30.0);
-        let first = image::RgbaImage::from_raw(wa::SIZE, wa::SIZE, rgba[0].clone()).unwrap();
+        let first = image::RgbaImage::from_raw(wa::SIZE, wa::SIZE, rgba[0].clone()).ok_or("invalid first frame")?;
         let tray = convert::tray_from_image(&image::DynamicImage::ImageRgba8(first)).map_err(|e| e.to_string())?;
         let webp = animated::frames_to_wa_webp(&animated::Frames { rgba, fps, size: wa::SIZE })
             .map_err(|e| e.to_string())?;
@@ -315,12 +362,49 @@ fn convert_any_to_wa(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, bool
     Ok((webp, tray, false))
 }
 
+/// Bounded parallel worker pool (max 4 threads on mobile to balance speed and RAM) with live progress.
+fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    progress: &ProgressTracker,
+    f: impl Fn(&T) -> Result<R, String> + Sync,
+) -> Result<Vec<R>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    progress.start(items.len());
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(items.len())
+        .min(4);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<R, String>>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let res = f(item);
+                progress.inc();
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+        }
+    });
+    progress.finish();
+    slots
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| "worker slot empty".to_string())?
+        })
+        .collect()
+}
+
 enum TgSource {
     Proxy(String),
     Direct(Client),
 }
 
-/// Prefer proxy server URL (safe for end users, keeps token off device); fall back to optional personal Bot Token.
 fn require_tg_source(settings: &AppSettings) -> Result<TgSource, String> {
     let srv = settings.server_url.trim().trim_end_matches('/');
     if !srv.is_empty() {
@@ -333,10 +417,11 @@ fn require_tg_source(settings: &AppSettings) -> Result<TgSource, String> {
     Err("Set the STIXK Server URL in Settings (or provide a personal Telegram Bot Token).".into())
 }
 
-fn proxy_download_file(base: &str, file_id: &str) -> Result<Vec<u8>, String> {
-    let resp = ureq::get(&format!("{base}/api/tg/file/{file_id}"))
+fn proxy_download_file(agent: &ureq::Agent, base: &str, file_id: &str) -> Result<Vec<u8>, String> {
+    let resp = agent
+        .get(&format!("{base}/api/tg/file/{file_id}"))
         .call()
-        .map_err(|e| format!("Failed to fetch sticker file from server: {e}"))?;
+        .map_err(|e| format!("Failed to download sticker from proxy: {e}"))?;
     let mut buf = Vec::new();
     resp.into_reader()
         .take(10 * 1024 * 1024)
@@ -345,137 +430,165 @@ fn proxy_download_file(base: &str, file_id: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn proxy_inspect(base: &str, name: &str) -> Result<InspectResp, String> {
-    let resp = ureq::post(&format!("{base}/api/tg/inspect"))
+fn proxy_inspect(agent: &ureq::Agent, base: &str, name: &str) -> Result<InspectResp, String> {
+    let resp = agent
+        .post(&format!("{base}/api/tg/inspect"))
         .send_json(serde_json::json!({ "link": name }))
         .map_err(|e| format!("Failed to reach STIXK proxy server: {e}"))?;
     resp.into_json::<InspectResp>().map_err(|e| e.to_string())
 }
 
-// --- Tauri Commands ---
+// --- Tauri Commands (all async + snake_case so mobile UI never blocks) ---
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
-    state.settings.lock().unwrap().clone()
+    state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
+fn get_convert_progress(state: State<'_, AppState>) -> ProgressSnapshot {
+    state.progress.snapshot()
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
     let path = settings_path(&app)?;
     fs::write(&path, serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    *state.settings.lock().unwrap() = settings;
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
     Ok(())
 }
 
-#[tauri::command]
-fn list_saved_packs(app: AppHandle) -> Result<Vec<SavedPack>, String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn list_saved_packs(app: AppHandle) -> Result<Vec<SavedPack>, String> {
     let root = packs_root(&app)?;
-    let mut out = Vec::new();
-    for entry in fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
-        if entry.path().is_dir() {
-            if let Some(p) = read_saved_pack(&entry.path()) {
-                out.push(p);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
+            if entry.path().is_dir() {
+                if let Some(p) = read_saved_pack(&entry.path()) {
+                    out.push(p);
+                }
             }
         }
-    }
-    out.sort_by(|a, b| b.id.cmp(&a.id));
-    Ok(out)
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn delete_saved_pack(app: AppHandle, id: String) -> Result<(), String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn delete_saved_pack(app: AppHandle, id: String) -> Result<(), String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err("Invalid pack ID".into());
     }
     let target = packs_root(&app)?.join(&id);
-    if target.exists() {
-        fs::remove_dir_all(target).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        if target.exists() {
+            fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn export_pack_wastickers(app: AppHandle, id: String) -> Result<String, String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn export_pack_wastickers(app: AppHandle, id: String) -> Result<String, String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err("Invalid pack ID".into());
     }
     let src = packs_root(&app)?.join(&id).join("pack.wastickers");
-    if !src.exists() {
-        return Err("Pack .wastickers file not found.".into());
-    }
     let dst = exports_root(&app)?.join(format!("{id}.wastickers"));
-    fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-    Ok(dst.to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-fn inspect_telegram_pack(state: State<'_, AppState>, link: String) -> Result<InspectResp, String> {
-    let name = link::parse_pack_name(&link).map_err(|e| e.to_string())?;
-    let cfg = state.settings.lock().unwrap().clone();
-    match require_tg_source(&cfg)? {
-        TgSource::Proxy(base) => proxy_inspect(&base, &name),
-        TgSource::Direct(client) => {
-            let set = client.get_sticker_set(&name).map_err(|e| e.to_string())?;
-            if !set.sticker_type.is_empty() && set.sticker_type != "regular" {
-                return Err(format!("Pack type '{}' is not supported yet.", set.sticker_type));
-            }
-            let (mut s_n, mut a_n, mut v_n) = (0, 0, 0);
-            let stickers = set
-                .stickers
-                .iter()
-                .enumerate()
-                .map(|(index, st)| {
-                    let kind = match st.kind() {
-                        Kind::Static => {
-                            s_n += 1;
-                            "static".into()
-                        }
-                        Kind::Animated => {
-                            a_n += 1;
-                            "tgs".into()
-                        }
-                        Kind::Video => {
-                            v_n += 1;
-                            "webm".into()
-                        }
-                    };
-                    let preview_file_id = match st.kind() {
-                        Kind::Static => st.file_id.clone(),
-                        _ => st.thumbnail.as_ref().map(|t| t.file_id.clone()).unwrap_or_else(|| st.file_id.clone()),
-                    };
-                    InspectSticker {
-                        index,
-                        file_id: st.file_id.clone(),
-                        preview_file_id,
-                        kind,
-                        emoji: st.emoji.clone().unwrap_or_default(),
-                    }
-                })
-                .collect();
-            Ok(InspectResp {
-                name: set.name,
-                title: set.title,
-                total: set.stickers.len(),
-                counts: InspectCounts { static_count: s_n, animated_count: a_n, video_count: v_n },
-                stickers,
-            })
+    tauri::async_runtime::spawn_blocking(move || {
+        if !src.exists() {
+            return Err("Pack .wastickers file not found.".into());
         }
-    }
+        fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        Ok(dst.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn fetch_telegram_preview(state: State<'_, AppState>, file_id: String) -> Result<String, String> {
-    let cfg = state.settings.lock().unwrap().clone();
-    let bytes = match require_tg_source(&cfg)? {
-        TgSource::Proxy(base) => proxy_download_file(&base, &file_id)?,
-        TgSource::Direct(client) => client.download(&file_id).map_err(|e| e.to_string())?,
-    };
-    let mime = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/webp" };
-    Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
+#[tauri::command(rename_all = "snake_case")]
+async fn inspect_telegram_pack(state: State<'_, AppState>, link: String) -> Result<InspectResp, String> {
+    let cfg = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let agent = state.http.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = link::parse_pack_name(&link).map_err(|e| e.to_string())?;
+        match require_tg_source(&cfg)? {
+            TgSource::Proxy(base) => proxy_inspect(&agent, &base, &name),
+            TgSource::Direct(client) => {
+                let set = client.get_sticker_set(&name).map_err(|e| e.to_string())?;
+                if !set.sticker_type.is_empty() && set.sticker_type != "regular" {
+                    return Err(format!("Pack type '{}' is not supported yet.", set.sticker_type));
+                }
+                let (mut s_n, mut a_n, mut v_n) = (0, 0, 0);
+                let stickers = set
+                    .stickers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, st)| {
+                        let kind = match st.kind() {
+                            Kind::Static => {
+                                s_n += 1;
+                                "static".into()
+                            }
+                            Kind::Animated => {
+                                a_n += 1;
+                                "tgs".into()
+                            }
+                            Kind::Video => {
+                                v_n += 1;
+                                "webm".into()
+                            }
+                        };
+                        let preview_file_id = match st.kind() {
+                            Kind::Static => st.file_id.clone(),
+                            _ => st.thumbnail.as_ref().map(|t| t.file_id.clone()).unwrap_or_else(|| st.file_id.clone()),
+                        };
+                        InspectSticker {
+                            index,
+                            file_id: st.file_id.clone(),
+                            preview_file_id,
+                            kind,
+                            emoji: st.emoji.clone().unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                Ok(InspectResp {
+                    name: set.name,
+                    title: set.title,
+                    total: set.stickers.len(),
+                    counts: InspectCounts { static_count: s_n, animated_count: a_n, video_count: v_n },
+                    stickers,
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
+async fn fetch_telegram_preview(state: State<'_, AppState>, file_id: String) -> Result<String, String> {
+    let cfg = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let agent = state.http.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = match require_tg_source(&cfg)? {
+            TgSource::Proxy(base) => proxy_download_file(&agent, &base, &file_id)?,
+            TgSource::Direct(client) => client.download(&file_id).map_err(|e| e.to_string())?,
+        };
+        let mime = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/webp" };
+        Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn convert_tg_pack_local(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -483,43 +596,44 @@ async fn convert_tg_pack_local(
     author: String,
     indices: Vec<usize>,
 ) -> Result<ConvertResult, String> {
-    let cfg = state.settings.lock().unwrap().clone();
+    let cfg = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let agent = state.http.clone();
+    let progress = state.progress.clone();
     let root = packs_root(&app)?;
+
     tauri::async_runtime::spawn_blocking(move || {
         let name = link::parse_pack_name(&link).map_err(|e| e.to_string())?;
         let author = if author.trim().is_empty() { "STIXK" } else { author.trim() };
 
-        let mut statics = Vec::new();
-        let mut anims = Vec::new();
-        let (pack_name, pack_title) = match require_tg_source(&cfg)? {
+        let (pack_name, pack_title, converted) = match require_tg_source(&cfg)? {
             TgSource::Proxy(base) => {
-                // Fetches raw sticker files via proxy (token stays safely on server), converts locally on device!
-                let inspected = proxy_inspect(&base, &name)?;
+                let inspected = proxy_inspect(&agent, &base, &name)?;
                 let chosen: Vec<_> = if indices.is_empty() {
-                    inspected.stickers.iter().collect()
+                    inspected.stickers.iter().cloned().collect()
                 } else {
-                    indices.iter().filter_map(|&i| inspected.stickers.get(i)).collect()
+                    indices.iter().filter_map(|&i| inspected.stickers.get(i).cloned()).collect()
                 };
-                for st in chosen {
+                let results = par_map(&chosen, &progress, |st| {
                     let fid = if st.file_id.is_empty() { &st.preview_file_id } else { &st.file_id };
-                    let raw = proxy_download_file(&base, fid)?;
-                    match st.kind.as_str() {
+                    let raw = proxy_download_file(&agent, &base, fid)?;
+                    let (webp, tray, is_anim) = match st.kind.as_str() {
                         "tgs" => {
-                            let (webp, tray) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
-                            anims.push((webp, tray, st.emoji.clone()));
+                            let (w, t) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
+                            (w, t, true)
                         }
                         "webm" => {
-                            let (webp, tray) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
-                            anims.push((webp, tray, st.emoji.clone()));
+                            let (w, t) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
+                            (w, t, true)
                         }
                         _ => {
-                            let webp = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
-                            let tray = convert::tray_png(&raw).map_err(|e| e.to_string())?;
-                            statics.push((webp, tray, st.emoji.clone()));
+                            let w = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
+                            let t = convert::tray_png(&raw).map_err(|e| e.to_string())?;
+                            (w, t, false)
                         }
-                    }
-                }
-                (inspected.name, inspected.title)
+                    };
+                    Ok((webp, tray, st.emoji.clone(), is_anim))
+                })?;
+                (inspected.name, inspected.title, results)
             }
             TgSource::Direct(client) => {
                 let set = client.get_sticker_set(&name).map_err(|e| e.to_string())?;
@@ -528,49 +642,62 @@ async fn convert_tg_pack_local(
                 } else {
                     indices.iter().filter_map(|&i| set.stickers.get(i)).collect()
                 };
-                for st in chosen {
+                let results = par_map(&chosen, &progress, |st| {
                     let raw = client.download(&st.file_id).map_err(|e| e.to_string())?;
                     let emoji = st.emoji.clone().unwrap_or_default();
-                    match st.kind() {
+                    let (webp, tray, is_anim) = match st.kind() {
                         Kind::Static => {
-                            let webp = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
-                            let tray = convert::tray_png(&raw).map_err(|e| e.to_string())?;
-                            statics.push((webp, tray, emoji));
+                            let w = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
+                            let t = convert::tray_png(&raw).map_err(|e| e.to_string())?;
+                            (w, t, false)
                         }
                         Kind::Animated => {
-                            let (webp, tray) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
-                            anims.push((webp, tray, emoji));
+                            let (w, t) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
+                            (w, t, true)
                         }
                         Kind::Video => {
-                            let (webp, tray) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
-                            anims.push((webp, tray, emoji));
+                            let (w, t) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
+                            (w, t, true)
                         }
-                    }
-                }
-                (set.name, set.title)
+                    };
+                    Ok((webp, tray, emoji, is_anim))
+                })?;
+                (set.name, set.title, results)
             }
         };
+
+        let mut statics = Vec::new();
+        let mut anims = Vec::new();
+        for (webp, tray, emoji, is_anim) in converted {
+            if is_anim {
+                anims.push((webp, tray, emoji));
+            } else {
+                statics.push((webp, tray, emoji));
+            }
+        }
         store_groups(&root, &pack_name, &pack_title, author, statics, anims)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn convert_files_to_wa_local(
     app: AppHandle,
+    state: State<'_, AppState>,
     title: String,
     author: String,
     files: Vec<FilePayload>,
 ) -> Result<ConvertResult, String> {
     let root = packs_root(&app)?;
+    let progress = state.progress.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let title = if title.trim().is_empty() { "My Pack" } else { title.trim() };
         let author = if author.trim().is_empty() { "STIXK" } else { author.trim() };
+        let converted = par_map(&files, &progress, |f| convert_any_to_wa(&f.name, &f.bytes))?;
         let mut statics = Vec::new();
         let mut anims = Vec::new();
-        for f in &files {
-            let (webp, tray, is_anim) = convert_any_to_wa(&f.name, &f.bytes)?;
+        for (webp, tray, is_anim) in converted {
             if is_anim {
                 anims.push((webp, tray, String::new()));
             } else {
@@ -619,9 +746,14 @@ fn store_groups(
     Ok(ConvertResult { packs: saved, skipped, message })
 }
 
-#[tauri::command]
-async fn convert_wa_to_tg_local(app: AppHandle, files: Vec<FilePayload>) -> Result<TgZipResult, String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn convert_wa_to_tg_local(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    files: Vec<FilePayload>,
+) -> Result<TgZipResult, String> {
     let out_dir = exports_root(&app)?;
+    let progress = state.progress.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut inputs = Vec::new();
         let mut pack_name = "stixk_telegram".to_string();
@@ -642,10 +774,7 @@ async fn convert_wa_to_tg_local(app: AppHandle, files: Vec<FilePayload>) -> Resu
         if inputs.is_empty() {
             return Err("No convertible stickers found.".into());
         }
-        let stickers: Vec<_> = inputs
-            .iter()
-            .map(|b| tg_out::to_tg_sticker(b).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
+        let stickers = par_map(&inputs, &progress, |b| tg_out::to_tg_sticker(b).map_err(|e| e.to_string()))?;
         let count = stickers.len();
         let zip_bytes = tg_out::pack_tg_zip(&pack_name, &stickers).map_err(|e| e.to_string())?;
         let fname = format!("{}-telegram.zip", sanitize_id(&pack_name));
@@ -662,14 +791,17 @@ async fn convert_wa_to_tg_local(app: AppHandle, files: Vec<FilePayload>) -> Resu
     .map_err(|e| e.to_string())?
 }
 
-/// Validates that the pack exists locally before Android JS bridge fires WhatsApp ENABLE_STICKER_PACK intent.
-#[tauri::command]
-fn get_pack_for_whatsapp(app: AppHandle, id: String) -> Result<SavedPack, String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn get_pack_for_whatsapp(app: AppHandle, id: String) -> Result<SavedPack, String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err("Invalid pack ID".into());
     }
     let dir = packs_root(&app)?.join(&id);
-    read_saved_pack(&dir).ok_or_else(|| "Pack not found in local storage.".into())
+    tauri::async_runtime::spawn_blocking(move || {
+        read_saved_pack(&dir).ok_or_else(|| "Pack not found in local storage.".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -677,11 +809,16 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let initial = load_settings_disk(app.handle());
-            app.manage(AppState { settings: Mutex::new(initial) });
+            app.manage(AppState {
+                settings: Mutex::new(initial),
+                http: build_http_agent(),
+                progress: Arc::new(ProgressTracker::new()),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            get_convert_progress,
             save_settings,
             list_saved_packs,
             delete_saved_pack,

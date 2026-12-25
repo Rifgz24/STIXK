@@ -3,7 +3,7 @@
 
 mod bridge;
 
-use bridge::{AppSettings, ConvertResult, InspectResp, SavedPack, TgZipResult};
+use bridge::{AppSettings, ConvertResult, InspectResp, ProgressSnapshot, SavedPack, TgZipResult};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::collections::{BTreeSet, HashMap};
@@ -112,6 +112,7 @@ fn App() -> impl IntoView {
     let (preview_urls, set_preview_urls) = signal(HashMap::<String, String>::new());
     let (selected, set_selected) = signal(BTreeSet::<usize>::new());
     let (conv_busy, set_conv_busy) = signal(false);
+    let (conv_progress, set_conv_progress) = signal(ProgressSnapshot::default());
     let (conv_err, set_conv_err) = signal(Option::<String>::None);
     let (conv_res, set_conv_res) = signal(Option::<ConvertResult>::None);
 
@@ -182,18 +183,25 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             match bridge::inspect_telegram(&trimmed).await {
                 Ok(resp) => {
-                    let all: BTreeSet<usize> = resp.stickers.iter().map(|s| s.index).collect();
-                    set_selected.set(all);
-                    let ids: Vec<String> = resp.stickers.iter().take(24).map(|s| s.preview_file_id.clone()).collect();
+                    // Select first 30 stickers by default (1 full WhatsApp pack); user can tap Select all for >30.
+                    let initial: BTreeSet<usize> = resp.stickers.iter().take(30).map(|s| s.index).collect();
+                    set_selected.set(initial);
+                    let proxy_base = settings.get_untracked().server_url.trim().trim_end_matches('/').to_string();
+                    let need_ipc_previews = bridge::is_tauri() && proxy_base.is_empty();
+                    let ids: Vec<String> = if need_ipc_previews {
+                        resp.stickers.iter().take(16).map(|s| s.preview_file_id.clone()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     set_pack.set(Some(resp));
-                    for fid in ids {
-                        let f_clone = fid.clone();
-                        spawn_local(async move {
-                            let url = bridge::preview_url(&f_clone).await;
+                    if need_ipc_previews {
+                        // Fetch previews sequentially only in direct Bot Token mode to avoid IPC contention.
+                        for fid in ids {
+                            let url = bridge::preview_url(&fid).await;
                             set_preview_urls.update(|m| {
-                                m.insert(f_clone, url);
+                                m.insert(fid, url);
                             });
-                        });
+                        }
                     }
                 }
                 Err(e) => {
@@ -227,7 +235,18 @@ fn App() -> impl IntoView {
         let pack_name = p.name.clone();
         set_conv_err.set(None);
         set_conv_res.set(None);
+        set_conv_progress.set(ProgressSnapshot { done: 0, total: idxs.len(), active: true });
         set_conv_busy.set(true);
+        // Poll real backend conversion progress every 450ms while busy
+        spawn_local(async move {
+            while conv_busy.get_untracked() {
+                let p = bridge::get_convert_progress().await;
+                if p.active {
+                    set_conv_progress.set(p);
+                }
+                bridge::sleep_ms(450).await;
+            }
+        });
         spawn_local(async move {
             match bridge::convert_tg_to_wa(&pack_name, &author, &idxs).await {
                 Ok(mut res) => {
@@ -245,6 +264,7 @@ fn App() -> impl IntoView {
                 Err(e) => set_conv_err.set(Some(e)),
             }
             set_conv_busy.set(false);
+            set_conv_progress.set(ProgressSnapshot::default());
         });
     };
 
@@ -325,7 +345,7 @@ fn App() -> impl IntoView {
                         <span class="app-brand-name">"STIXK"</span>
                         <span class="app-brand-sub">
                             {move || if bridge::is_tauri() {
-                                tr(lang.get(), "Prism v0.1.1", "Prism v0.1.1")
+                                tr(lang.get(), "Prism v0.1.2", "Prism v0.1.2")
                             } else {
                                 tr(lang.get(), "Mobile Preview", "Pratinjau Mobile")
                             }}
@@ -660,7 +680,17 @@ fn App() -> impl IntoView {
                                                         <div class="notice" role="status" style="margin-top:0.75rem">
                                                             <span>
                                                                 <strong>{move || tr(lang.get(), "Working:", "Proses:")}</strong>
-                                                                {move || tr(lang.get(), "Converting stickers and preparing WhatsApp pack...", "Mengonversi stiker dan menyiapkan paket WhatsApp...")}
+                                                                {move || {
+                                                                    let pr = conv_progress.get();
+                                                                    if pr.total > 0 {
+                                                                        match lang.get() {
+                                                                            Lang::En => format!("Converting {} / {} stickers...", pr.done, pr.total),
+                                                                            Lang::Id => format!("Mengonversi {} / {} stiker...", pr.done, pr.total),
+                                                                        }
+                                                                    } else {
+                                                                        tr(lang.get(), "Converting stickers and preparing WhatsApp pack...", "Mengonversi stiker dan menyiapkan paket WhatsApp...").to_string()
+                                                                    }
+                                                                }}
                                                             </span>
                                                         </div>
                                                     })}
@@ -713,7 +743,17 @@ fn App() -> impl IntoView {
                                                                 >
                                                                     <span class="checker-well">
                                                                         <img
-                                                                            src=move || preview_urls.get().get(&fid).cloned().unwrap_or_else(|| format!("/api/tg/file/{fid}"))
+                                                                            src=move || {
+                                                                                if let Some(u) = preview_urls.get().get(&fid) {
+                                                                                    return u.clone();
+                                                                                }
+                                                                                let base = settings.get().server_url.trim().trim_end_matches('/').to_string();
+                                                                                if !base.is_empty() {
+                                                                                    format!("{base}/api/tg/file/{fid}")
+                                                                                } else {
+                                                                                    format!("/api/tg/file/{fid}")
+                                                                                }
+                                                                            }
                                                                             width="62"
                                                                             height="62"
                                                                             loading="lazy"

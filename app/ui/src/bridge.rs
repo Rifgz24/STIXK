@@ -71,6 +71,13 @@ pub struct TgZipResult {
     pub blob_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ProgressSnapshot {
+    pub done: usize,
+    pub total: usize,
+    pub active: bool,
+}
+
 #[derive(Serialize)]
 struct FilePayload {
     name: String,
@@ -131,6 +138,26 @@ async fn tauri_call<A: Serialize, R: for<'de> Deserialize<'de>>(cmd: &str, args:
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
+}
+
+pub async fn get_convert_progress() -> ProgressSnapshot {
+    if is_tauri() {
+        #[derive(Serialize)]
+        struct Empty {}
+        if let Ok(p) = tauri_call::<_, ProgressSnapshot>("get_convert_progress", &Empty {}).await {
+            return p;
+        }
+    }
+    ProgressSnapshot::default()
+}
+
+pub async fn sleep_ms(ms: i32) {
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = JsFuture::from(p).await;
 }
 
 pub async fn get_settings() -> AppSettings {
