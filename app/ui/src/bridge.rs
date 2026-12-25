@@ -299,15 +299,20 @@ pub async fn preview_url(file_id: &str) -> String {
     format!("/api/tg/file/{file_id}")
 }
 
-pub async fn convert_tg_to_wa(link: &str, author: &str, indices: &[usize]) -> Result<ConvertResult, String> {
+pub async fn convert_tg_to_wa(link: &str, title: &str, author: &str, indices: &[usize]) -> Result<ConvertResult, String> {
     if is_tauri() {
         #[derive(Serialize)]
         struct Args<'a> {
             link: &'a str,
+            title: &'a str,
             author: &'a str,
             indices: &'a [usize],
         }
-        return tauri_call::<_, ConvertResult>("convert_tg_pack_local", &Args { link, author, indices }).await;
+        return tauri_call::<_, ConvertResult>(
+            "convert_tg_pack_local",
+            &Args { link, title, author, indices },
+        )
+        .await;
     }
     // Fallback browser preview via stixk-server
     let body = serde_json::to_string(&serde_json::json!({ "link": link, "author": author, "indices": indices }))

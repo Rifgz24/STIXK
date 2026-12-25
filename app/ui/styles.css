@@ -326,6 +326,70 @@ input:disabled {
   margin-top: 0.75rem;
 }
 
+.field-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-top: 0.75rem;
+}
+
+.field-grid-2 .field + .field {
+  margin-top: 0;
+}
+
+.ready-packs-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.ready-packs-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ready-packs-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 800;
+}
+
+.pack-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: var(--wa-tint);
+  border: 1px solid var(--wa-edge);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.ready-pack-card {
+  padding: 0.85rem;
+  border-radius: 16px;
+  background: var(--glass-well);
+  border: 1px solid var(--glass-edge-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.ready-pack-card[data-added="true"] {
+  border-color: var(--wa-edge);
+  background: var(--wa-tint);
+}
+
+.pack-split-note {
+  margin: 0.45rem 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
 .field label {
   font-size: 0.8125rem;
   font-weight: 700;

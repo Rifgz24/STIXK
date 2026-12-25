@@ -215,21 +215,45 @@ fn load_settings_disk(app: &AppHandle) -> AppSettings {
     s
 }
 
-fn sanitize_id(raw: &str) -> String {
+fn sanitize_id(raw: &str, suffix: &str) -> String {
     let clean: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(32)
+        .take(28)
         .collect();
     let trimmed = clean.trim_matches('_');
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() % 100_000);
     if trimmed.is_empty() {
-        format!("pack_{stamp}")
+        format!("pack{suffix}_{stamp}")
     } else {
-        format!("{trimmed}_{stamp}")
+        format!("{trimmed}{suffix}_{stamp}")
     }
+}
+
+/// Split stickers into balanced WhatsApp-valid chunks of 3..=30 stickers so the tail never drops below 3.
+fn split_wa_chunks<T>(items: &[T]) -> Vec<&[T]> {
+    let n = items.len();
+    if n <= wa::MAX_PER_PACK {
+        return vec![items];
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while n - pos > wa::MAX_PER_PACK {
+        let rem_after = n - (pos + wa::MAX_PER_PACK);
+        let take = if rem_after > 0 && rem_after < wa::MIN_PER_PACK {
+            wa::MAX_PER_PACK - (wa::MIN_PER_PACK - rem_after)
+        } else {
+            wa::MAX_PER_PACK
+        };
+        out.push(&items[pos..pos + take]);
+        pos += take;
+    }
+    if pos < n {
+        out.push(&items[pos..]);
+    }
+    out
 }
 
 fn read_saved_pack(dir: &Path) -> Option<SavedPack> {
@@ -251,12 +275,13 @@ fn read_saved_pack(dir: &Path) -> Option<SavedPack> {
 fn save_wa_pack(
     root: &Path,
     base_name: &str,
+    id_suffix: &str,
     title: &str,
     author: &str,
     animated: bool,
     items: &[(Vec<u8>, Vec<u8>, String)],
 ) -> Result<SavedPack, String> {
-    let id = sanitize_id(base_name);
+    let id = sanitize_id(base_name, id_suffix);
     let dir = root.join(&id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
@@ -473,16 +498,23 @@ fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: AppSettin
 async fn list_saved_packs(app: AppHandle) -> Result<Vec<SavedPack>, String> {
     let root = packs_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut out = Vec::new();
+        let mut out: Vec<(u64, SavedPack)> = Vec::new();
         for entry in fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
-            if entry.path().is_dir() {
-                if let Some(p) = read_saved_pack(&entry.path()) {
-                    out.push(p);
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(p) = read_saved_pack(&path) {
+                    let mtime = fs::metadata(path.join("meta.json"))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs());
+                    out.push((mtime, p));
                 }
             }
         }
-        out.sort_by(|a, b| b.id.cmp(&a.id));
-        Ok(out)
+        // Newest batch first; within the same second keep Pack 1, Pack 2, ... in ascending order.
+        out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        Ok(out.into_iter().map(|(_, p)| p).collect())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -603,6 +635,7 @@ async fn convert_tg_pack_local(
     app: AppHandle,
     state: State<'_, AppState>,
     link: String,
+    title: String,
     author: String,
     indices: Vec<usize>,
 ) -> Result<ConvertResult, String> {
@@ -614,6 +647,7 @@ async fn convert_tg_pack_local(
     tauri::async_runtime::spawn_blocking(move || {
         let name = link::parse_pack_name(&link).map_err(|e| e.to_string())?;
         let author = if author.trim().is_empty() { "STIXK" } else { author.trim() };
+        let custom_title = title.trim().to_string();
 
         let (pack_name, pack_title, converted) = match require_tg_source(&cfg)? {
             TgSource::Proxy(base) => {
@@ -685,7 +719,9 @@ async fn convert_tg_pack_local(
                 statics.push((webp, tray, emoji));
             }
         }
-        store_groups(&root, &pack_name, &pack_title, author, statics, anims)
+        let final_title = if custom_title.is_empty() { pack_title } else { custom_title };
+        let base_id = if final_title.trim().is_empty() { &pack_name } else { &final_title };
+        store_groups(&root, base_id, &final_title, author, statics, anims)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -739,11 +775,17 @@ fn store_groups(
             skipped += group.len();
             continue;
         }
-        let chunks: Vec<_> = group.chunks(wa::MAX_PER_PACK).collect();
-        let multi = chunks.len() > 1;
+        let chunks = split_wa_chunks(&group);
+        let total_parts = chunks.len();
+        let multi = total_parts > 1;
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let ptitle = if multi { format!("{title} {}", idx + 1) } else { title.to_string() };
-            let p = save_wa_pack(root, &format!("{base}{tag}"), &ptitle, author, is_anim, chunk)?;
+            let ptitle = if multi {
+                format!("{title} ({}/{total_parts})", idx + 1)
+            } else {
+                title.to_string()
+            };
+            let suffix = if multi { format!("{tag}_p{:02}", idx + 1) } else { tag.to_string() };
+            let p = save_wa_pack(root, base, &suffix, &ptitle, author, is_anim, chunk)?;
             saved.push(p);
         }
     }
@@ -787,7 +829,7 @@ async fn convert_wa_to_tg_local(
         let stickers = par_map(&inputs, &progress, |b| tg_out::to_tg_sticker(b).map_err(|e| e.to_string()))?;
         let count = stickers.len();
         let zip_bytes = tg_out::pack_tg_zip(&pack_name, &stickers).map_err(|e| e.to_string())?;
-        let fname = format!("{}-telegram.zip", sanitize_id(&pack_name));
+        let fname = format!("{}-telegram.zip", sanitize_id(&pack_name, ""));
         let full = out_dir.join(&fname);
         fs::write(&full, zip_bytes).map_err(|e| e.to_string())?;
         Ok(TgZipResult {
@@ -842,4 +884,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run STIXK app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_wa_chunks_balances_tail_above_min_3() {
+        let lens = |n: usize| -> Vec<usize> {
+            let v: Vec<usize> = (0..n).collect();
+            split_wa_chunks(&v).into_iter().map(|c| c.len()).collect()
+        };
+        assert_eq!(lens(3), vec![3]);
+        assert_eq!(lens(30), vec![30]);
+        assert_eq!(lens(31), vec![28, 3]);
+        assert_eq!(lens(32), vec![29, 3]);
+        assert_eq!(lens(33), vec![30, 3]);
+        assert_eq!(lens(34), vec![30, 4]);
+        assert_eq!(lens(60), vec![30, 30]);
+        assert_eq!(lens(61), vec![30, 28, 3]);
+        assert_eq!(lens(62), vec![30, 29, 3]);
+    }
+
+    #[test]
+    fn sanitize_id_multi_pack_suffixes_are_distinct() {
+        let a = sanitize_id("HotCherry", "_anim_p01");
+        let b = sanitize_id("HotCherry", "_anim_p02");
+        assert_ne!(a, b);
+        assert!(a.len() <= 64 && b.len() <= 64);
+    }
 }
