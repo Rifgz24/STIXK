@@ -1,0 +1,75 @@
+name: Build Android APK (STIXK)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'crates/core/**'
+      - 'assets/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust with WASM and Android aarch64 targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27 and platform 35
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - name: Install Trunk and Tauri CLI v2
+        run: |
+          curl -sSL https://github.com/trunk-rs/trunk/releases/download/v0.22.3/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin
+          npm install -g @tauri-apps/cli@2
+          trunk --version
+          tauri --version
+
+      - name: Build Liquid Glass Mobile UI (Leptos WASM)
+        working-directory: app/ui
+        run: trunk build --release
+
+      - name: Initialize Tauri Android project and overlay WhatsApp ContentProvider
+        working-directory: app
+        run: |
+          tauri android init --ci
+          python3 src-tauri/android-src/patch_android.py
+
+      - name: Build Android APK (aarch64 debug, ready to install)
+        working-directory: app
+        run: tauri android build --apk --debug --target aarch64
+
+      - name: Collect APK artifact
+        run: |
+          mkdir -p dist-apk
+          APK=$(find app/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Built APK: $APK"
+          cp "$APK" dist-apk/stixk-android-arm64.apk
+          ls -lh dist-apk/
+
+      - name: Upload STIXK Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: stixk-android-apk
+          path: dist-apk/stixk-android-arm64.apk
+          retention-days: 30

@@ -1,6 +1,10 @@
 /target
 /web/target
 /web/dist
+/app/ui/target
+/app/ui/dist
+/app/src-tauri/target
+/app/src-tauri/gen
 .env
 *.wastickers
 /out
