@@ -663,8 +663,12 @@ async fn main() {
     let state = Arc::new(AppState { tg, cache: Mutex::new(Cache::default()) });
     let web_dir = std::env::var("STIXK_WEB_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("web/dist"));
     let assets_dir = PathBuf::from("assets");
+    let host: std::net::IpAddr = std::env::var("HOST")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let port: u16 = std::env::var("PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(3000);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::from((host, port));
 
     let app = build_router(state, web_dir, assets_dir);
     let listener = tokio::net::TcpListener::bind(addr).await.expect("gagal bind port");

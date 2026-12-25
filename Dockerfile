@@ -24,6 +24,7 @@ COPY --from=builder /src/target/release/stixk-server /usr/local/bin/stixk-server
 COPY --from=builder /src/web/dist /app/web/dist
 COPY --from=builder /src/assets /app/assets
 
+ENV HOST=0.0.0.0
 ENV PORT=3000
 ENV STIXK_WEB_DIR=/app/web/dist
 EXPOSE 3000
