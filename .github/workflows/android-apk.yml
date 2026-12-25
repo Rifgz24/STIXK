@@ -19,7 +19,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -29,14 +29,16 @@ jobs:
         with:
           targets: wasm32-unknown-unknown,aarch64-linux-android
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27 and platform 35
+      - name: Configure pre-installed Android SDK and NDK
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR=$(find "$SDK/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
+          echo "Using SDK=$SDK SDKMGR=$SDKMGR"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
+          echo "NDK_HOME=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
 
       - name: Install Trunk and Tauri CLI v2
         run: |
