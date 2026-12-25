@@ -59,9 +59,21 @@ class StickerContentProvider : ContentProvider() {
 
     override fun onCreate(): Boolean = true
 
-    private fun packsDir(): File {
+    private fun candidateRoots(): List<File> {
         val ctx = context ?: throw IllegalStateException("Context missing")
-        return File(ctx.filesDir, "packs")
+        val list = mutableListOf(File(ctx.filesDir, "packs"))
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            list.add(File(File(ctx.dataDir, ctx.packageName), "packs"))
+        }
+        return list
+    }
+
+    private fun findPackDir(id: String): File? {
+        for (root in candidateRoots()) {
+            val d = File(root, id)
+            if (File(d, "meta.json").isFile) return d
+        }
+        return null
     }
 
     private fun readMeta(packDir: File): JSONObject? {
@@ -102,8 +114,16 @@ class StickerContentProvider : ContentProvider() {
         return when (MATCHER.match(uri)) {
             METADATA_CODE -> {
                 val cursor = MatrixCursor(METADATA_COLUMNS)
-                packsDir().listFiles()?.filter { it.isDirectory }?.forEach { dir ->
-                    readMeta(dir)?.let { appendPackRow(cursor, it) }
+                val seen = mutableSetOf<String>()
+                for (root in candidateRoots()) {
+                    root.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                        readMeta(dir)?.let { meta ->
+                            val id = meta.optString("identifier")
+                            if (id.isNotEmpty() && seen.add(id)) {
+                                appendPackRow(cursor, meta)
+                            }
+                        }
+                    }
                 }
                 cursor
             }
@@ -111,13 +131,13 @@ class StickerContentProvider : ContentProvider() {
                 val id = uri.lastPathSegment ?: return null
                 if (!SAFE_ID.matches(id)) return null
                 val cursor = MatrixCursor(METADATA_COLUMNS)
-                readMeta(File(packsDir(), id))?.let { appendPackRow(cursor, it) }
+                findPackDir(id)?.let { readMeta(it) }?.let { appendPackRow(cursor, it) }
                 cursor
             }
             STICKERS_CODE -> {
                 val id = uri.lastPathSegment ?: return null
                 if (!SAFE_ID.matches(id)) return null
-                val meta = readMeta(File(packsDir(), id)) ?: return MatrixCursor(STICKER_COLUMNS)
+                val meta = findPackDir(id)?.let { readMeta(it) } ?: return MatrixCursor(STICKER_COLUMNS)
                 val cursor = MatrixCursor(STICKER_COLUMNS)
                 val arr = meta.optJSONArray("stickers") ?: return cursor
                 for (i in 0 until arr.length()) {
@@ -149,10 +169,11 @@ class StickerContentProvider : ContentProvider() {
         if (!SAFE_ID.matches(id) || !SAFE_FILE.matches(fileName) || fileName.contains("..")) {
             throw SecurityException("Invalid sticker asset path")
         }
-        val file = File(File(packsDir(), id), fileName)
+        val packDir = findPackDir(id) ?: throw FileNotFoundException("Pack not found: $id")
+        val file = File(packDir, fileName)
         if (!file.isFile) throw FileNotFoundException("Asset not found: $id/$fileName")
         val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        return AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+        return AssetFileDescriptor(pfd, 0, file.length())
     }
 
     override fun getType(uri: Uri): String = when (MATCHER.match(uri)) {

@@ -55,6 +55,7 @@ if "com.rifgz.stixk.stickercontentprovider" not in existing_providers:
             f"{{{ANDROID_NS}}}authorities": "com.rifgz.stixk.stickercontentprovider",
             f"{{{ANDROID_NS}}}enabled": "true",
             f"{{{ANDROID_NS}}}exported": "true",
+            f"{{{ANDROID_NS}}}readPermission": "com.whatsapp.sticker.READ",
         },
     )
 

@@ -172,7 +172,17 @@ fn build_http_agent() -> ureq::Agent {
 }
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| format!("failed to access app_data_dir: {e}"))?;
+    #[cfg(target_os = "android")]
+    let dir = app
+        .path()
+        .data_dir()
+        .map_err(|e| format!("failed to access data_dir: {e}"))?
+        .join("files");
+    #[cfg(not(target_os = "android"))]
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to access app_data_dir: {e}"))?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
