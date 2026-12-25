@@ -1,14 +1,17 @@
-name: Build Android APK (STIXK)
+name: Build & Release Android APK (STIXK)
 
 on:
   push:
-    branches: [main]
-    paths:
-      - 'app/**'
-      - 'crates/core/**'
-      - 'assets/**'
-      - '.github/workflows/android-apk.yml'
+    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      codename:
+        description: 'Release codename (for example: Prism)'
+        required: false
+        default: 'Prism'
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -17,6 +20,25 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Determine release version and filename
+        id: meta
+        run: |
+          CODENAME="${{ github.event.inputs.codename || 'Prism' }}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            TAG="v0.1.0"
+            VER="0.1.0"
+          fi
+          SLUG=$(echo "$CODENAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
+          APK_NAME="stixk-${VER}-${SLUG}.apk"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "codename=$CODENAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "Building $APK_NAME (release $TAG \"$CODENAME\")"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v5
@@ -33,19 +55,16 @@ jobs:
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMGR=$(find "$SDK/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
-          echo "Using SDK=$SDK SDKMGR=$SDKMGR"
           yes | "$SDKMGR" --licenses >/dev/null || true
           "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
-          echo "NDK_HOME=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
-          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install Trunk and Tauri CLI v2
         run: |
           curl -sSL https://github.com/trunk-rs/trunk/releases/download/v0.22.3/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin
           npm install -g @tauri-apps/cli@2
-          trunk --version
-          tauri --version
 
       - name: Build Liquid Glass Mobile UI (Leptos WASM)
         working-directory: app/ui
@@ -57,21 +76,80 @@ jobs:
           tauri android init --ci
           python3 src-tauri/android-src/patch_android.py
 
-      - name: Build Android APK (aarch64 debug, ready to install)
+      - name: Build stripped Release Android APK (aarch64)
         working-directory: app
-        run: tauri android build --apk --debug --target aarch64
+        env:
+          STIXK_DEFAULT_SERVER_URL: ${{ vars.STIXK_DEFAULT_SERVER_URL }}
+        run: tauri android build --apk --target aarch64
 
-      - name: Collect APK artifact
+      - name: Zipalign and sign Release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.STIXK_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.STIXK_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.STIXK_KEY_ALIAS }}
         run: |
           mkdir -p dist-apk
-          APK=$(find app/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          echo "Built APK: $APK"
-          cp "$APK" dist-apk/stixk-android-arm64.apk
-          ls -lh dist-apk/
+          RAW_APK=$(find app/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found raw APK: $RAW_APK"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
 
-      - name: Upload STIXK Android APK
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            echo "$KEYSTORE_B64" | base64 -d > stixk-release.jks
+            PASS="$KEYSTORE_PASS"
+            ALIAS="${KEY_ALIAS:-stixk}"
+          else
+            keytool -genkeypair -v -keystore stixk-release.jks -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias stixk -storepass stixkpass -keypass stixkpass \
+              -dname "CN=STIXK, O=Rifgz24, C=ID"
+            PASS="stixkpass"
+            ALIAS="stixk"
+          fi
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" dist-apk/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks stixk-release.jks \
+            --ks-pass "pass:$PASS" \
+            --ks-key-alias "$ALIAS" \
+            --out "dist-apk/${{ steps.meta.outputs.apk_name }}" \
+            dist-apk/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify "dist-apk/${{ steps.meta.outputs.apk_name }}"
+          rm -f dist-apk/aligned.apk stixk-release.jks
+          ls -lh "dist-apk/${{ steps.meta.outputs.apk_name }}"
+
+      - name: Upload STIXK Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: stixk-android-apk
-          path: dist-apk/stixk-android-arm64.apk
+          path: dist-apk/${{ steps.meta.outputs.apk_name }}
           retention-days: 30
+
+      - name: Publish GitHub Release on tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK="dist-apk/${{ steps.meta.outputs.apk_name }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          CODENAME="${{ steps.meta.outputs.codename }}"
+          NOTES=$(cat <<EOF
+          ## STIXK ${TAG} "${CODENAME}"
+
+          First public Android release of STIXK, a two-way Telegram and WhatsApp sticker converter built in Rust.
+
+          ### Highlights
+          - **Liquid Glass Android UI**: 3-tab thumb-first navigation (Convert, Library, Settings) with Dark Glass and Light Glass themes.
+          - **Bilingual (EN / ID)**: English default with live Indonesian language toggle.
+          - **Direct WhatsApp Import**: Built-in Android \`StickerContentProvider\` (\`ENABLE_STICKER_PACK\` intent) supporting both static and animated packs on WhatsApp and WhatsApp Business.
+          - **All Sticker Formats**: Static WebP/PNG/JPG, animated Lottie (\`.tgs\`), VP9 video (\`.webm\` with alpha), GIF, and \`.wastickers\` to Telegram \`.zip\`.
+          - **Proxy-First Setup**: Connects to a STIXK proxy server (keeps your Telegram Bot Token off the device) while running sticker encoding locally on the phone.
+
+          ### Install
+          1. Download \`${{ steps.meta.outputs.apk_name }}\` below (ARM64 Android).
+          2. Install the APK on your Android device.
+          3. In **Settings**, enter your STIXK Proxy Server URL (or expand Advanced to use a personal Bot Token), then paste any Telegram pack link and tap **Add to WhatsApp**.
+          EOF
+          )
+          gh release create "$TAG" "$APK" \
+            --title "STIXK ${TAG} \"${CODENAME}\"" \
+            --notes "$NOTES"

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>STIXK Android | Konverter dan Impor Stiker</title>
+  <title>STIXK Android | Sticker Converter and WhatsApp Importer</title>
   <link rel="icon" type="image/svg+xml" href="/stixk-icon.svg">
   <link data-trunk rel="copy-file" href="../../assets/stixk-icon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -15,15 +15,18 @@
       try {
         var saved = localStorage.getItem('stixk-app-theme');
         document.documentElement.setAttribute('data-theme', saved === 'light' ? 'light' : 'dark');
+        var lang = localStorage.getItem('stixk-app-lang');
+        document.documentElement.lang = lang === 'id' ? 'id' : 'en';
       } catch (e) {
         document.documentElement.setAttribute('data-theme', 'dark');
+        document.documentElement.lang = 'en';
       }
     })();
   </script>
 </head>
 <body>
   <noscript>
-    <p style="padding:1rem;font-family:system-ui,sans-serif">STIXK memerlukan WebAssembly untuk berjalan.</p>
+    <p style="padding:1rem;font-family:system-ui,sans-serif">STIXK requires WebAssembly to run.</p>
   </noscript>
 </body>
 </html>

@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>STIXK | Konverter Stiker Telegram dan WhatsApp</title>
-  <meta name="description" content="Konversi pack stiker Telegram (.webp, .tgs, .webm) ke format WhatsApp (.wastickers) dan sebaliknya menjadi file siap pakai.">
+  <title>STIXK | Telegram and WhatsApp Sticker Converter</title>
+  <meta name="description" content="Convert static, animated Lottie (.tgs), and VP9 video (.webm) sticker packs between Telegram and WhatsApp.">
   <link rel="icon" type="image/svg+xml" href="/stixk-icon.svg">
   <link data-trunk rel="copy-file" href="../assets/stixk-icon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -16,15 +16,18 @@
       try {
         var saved = localStorage.getItem('stixk-theme');
         document.documentElement.setAttribute('data-theme', saved === 'dark' ? 'dark' : 'light');
+        var lang = localStorage.getItem('stixk-lang');
+        document.documentElement.lang = lang === 'id' ? 'id' : 'en';
       } catch (e) {
         document.documentElement.setAttribute('data-theme', 'light');
+        document.documentElement.lang = 'en';
       }
     })();
   </script>
 </head>
 <body>
   <noscript>
-    <p style="padding:1rem;font-family:system-ui,sans-serif">STIXK memerlukan JavaScript dan WebAssembly untuk berjalan di browser.</p>
+    <p style="padding:1rem;font-family:system-ui,sans-serif">STIXK requires WebAssembly and JavaScript to run in your browser.</p>
   </noscript>
 </body>
 </html>

@@ -21,3 +21,10 @@ base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 webp-animation = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

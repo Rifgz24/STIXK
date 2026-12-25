@@ -1,11 +1,13 @@
-//! Backend native Tauri 2 (Android & Desktop) untuk STIXK.
-//! Menjalankan konversi stixk-core langsung di perangkat, menyimpan koleksi pack untuk
-//! StickerContentProvider WhatsApp, dan mendukung Bot Token lokal maupun proxy server STIXK.
+//! Native Tauri 2 backend (Android & Desktop) for STIXK.
+//! Runs `stixk-core` conversions locally on device, persists sticker packs for Android
+//! WhatsApp `StickerContentProvider`, and fetches Telegram packs via the configured
+//! STIXK proxy server (default) or an optional personal Bot Token.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -18,6 +20,12 @@ use stixk_core::{
 };
 use tauri::{AppHandle, Manager, State};
 
+/// Optional compile-time default proxy server URL (injected via `STIXK_DEFAULT_SERVER_URL`).
+const DEFAULT_SERVER_URL: &str = match option_env!("STIXK_DEFAULT_SERVER_URL") {
+    Some(s) => s,
+    None => "",
+};
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppSettings {
     pub tg_bot_token: String,
@@ -29,7 +37,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             tg_bot_token: String::new(),
-            server_url: String::new(),
+            server_url: DEFAULT_SERVER_URL.to_string(),
             default_author: "STIXK".into(),
         }
     }
@@ -45,8 +53,12 @@ pub struct InspectCounts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectSticker {
     pub index: usize,
+    #[serde(default)]
+    pub file_id: String,
     pub preview_file_id: String,
     pub kind: String,
+    #[serde(default)]
+    pub emoji: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +70,7 @@ pub struct InspectResp {
     pub stickers: Vec<InspectSticker>,
 }
 
-/// Metadata pack yang dibaca oleh UI DAN oleh Android `StickerContentProvider.kt`.
+/// Pack metadata shared between the app UI and Android `StickerContentProvider.kt`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMeta {
     pub identifier: String,
@@ -113,7 +125,7 @@ struct AppState {
 }
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| format!("gagal akses app_data_dir: {e}"))?;
+    let dir = app.path().app_data_dir().map_err(|e| format!("failed to access app_data_dir: {e}"))?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -135,11 +147,15 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_settings_disk(app: &AppHandle) -> AppSettings {
-    settings_path(app)
+    let mut s: AppSettings = settings_path(app)
         .ok()
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if s.server_url.trim().is_empty() && !DEFAULT_SERVER_URL.is_empty() {
+        s.server_url = DEFAULT_SERVER_URL.to_string();
+    }
+    s
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -276,7 +292,7 @@ fn convert_any_to_wa(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, bool
                 break;
             }
             let (fw, fh) = f.dimensions();
-            let img = image::RgbaImage::from_raw(fw, fh, f.data().to_vec()).ok_or("frame rusak")?;
+            let img = image::RgbaImage::from_raw(fw, fh, f.data().to_vec()).ok_or("corrupt frame")?;
             rgba.push(fit_512(&img).into_raw());
             last_ts = ts;
             if rgba.len() >= 200 {
@@ -284,7 +300,7 @@ fn convert_any_to_wa(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, bool
             }
         }
         if rgba.is_empty() {
-            return Err("animated webp kosong".into());
+            return Err("empty animated webp".into());
         }
         let span = (last_ts - first_ts.unwrap_or(0)).max(1) as f64;
         let fps = ((rgba.len() as f64 * 1000.0) / span).clamp(1.0, 30.0);
@@ -299,21 +315,41 @@ fn convert_any_to_wa(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, bool
     Ok((webp, tray, false))
 }
 
+enum TgSource {
+    Proxy(String),
+    Direct(Client),
+}
+
+/// Prefer proxy server URL (safe for end users, keeps token off device); fall back to optional personal Bot Token.
 fn require_tg_source(settings: &AppSettings) -> Result<TgSource, String> {
-    let tok = settings.tg_bot_token.trim();
-    if !tok.is_empty() {
-        return Ok(TgSource::Direct(Client::new(tok)));
-    }
     let srv = settings.server_url.trim().trim_end_matches('/');
     if !srv.is_empty() {
         return Ok(TgSource::Proxy(srv.to_string()));
     }
-    Err("Isi Bot Token Telegram atau URL Server STIXK di tab Setelan terlebih dulu.".into())
+    let tok = settings.tg_bot_token.trim();
+    if !tok.is_empty() {
+        return Ok(TgSource::Direct(Client::new(tok)));
+    }
+    Err("Set the STIXK Server URL in Settings (or provide a personal Telegram Bot Token).".into())
 }
 
-enum TgSource {
-    Direct(Client),
-    Proxy(String),
+fn proxy_download_file(base: &str, file_id: &str) -> Result<Vec<u8>, String> {
+    let resp = ureq::get(&format!("{base}/api/tg/file/{file_id}"))
+        .call()
+        .map_err(|e| format!("Failed to fetch sticker file from server: {e}"))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(10 * 1024 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn proxy_inspect(base: &str, name: &str) -> Result<InspectResp, String> {
+    let resp = ureq::post(&format!("{base}/api/tg/inspect"))
+        .send_json(serde_json::json!({ "link": name }))
+        .map_err(|e| format!("Failed to reach STIXK proxy server: {e}"))?;
+    resp.into_json::<InspectResp>().map_err(|e| e.to_string())
 }
 
 // --- Tauri Commands ---
@@ -350,7 +386,7 @@ fn list_saved_packs(app: AppHandle) -> Result<Vec<SavedPack>, String> {
 #[tauri::command]
 fn delete_saved_pack(app: AppHandle, id: String) -> Result<(), String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("ID pack tidak valid".into());
+        return Err("Invalid pack ID".into());
     }
     let target = packs_root(&app)?.join(&id);
     if target.exists() {
@@ -362,11 +398,11 @@ fn delete_saved_pack(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 fn export_pack_wastickers(app: AppHandle, id: String) -> Result<String, String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("ID pack tidak valid".into());
+        return Err("Invalid pack ID".into());
     }
     let src = packs_root(&app)?.join(&id).join("pack.wastickers");
     if !src.exists() {
-        return Err("File .wastickers tidak ditemukan untuk pack ini.".into());
+        return Err("Pack .wastickers file not found.".into());
     }
     let dst = exports_root(&app)?.join(format!("{id}.wastickers"));
     fs::copy(&src, &dst).map_err(|e| e.to_string())?;
@@ -378,10 +414,11 @@ fn inspect_telegram_pack(state: State<'_, AppState>, link: String) -> Result<Ins
     let name = link::parse_pack_name(&link).map_err(|e| e.to_string())?;
     let cfg = state.settings.lock().unwrap().clone();
     match require_tg_source(&cfg)? {
+        TgSource::Proxy(base) => proxy_inspect(&base, &name),
         TgSource::Direct(client) => {
             let set = client.get_sticker_set(&name).map_err(|e| e.to_string())?;
             if !set.sticker_type.is_empty() && set.sticker_type != "regular" {
-                return Err(format!("Tipe pack '{}' belum didukung.", set.sticker_type));
+                return Err(format!("Pack type '{}' is not supported yet.", set.sticker_type));
             }
             let (mut s_n, mut a_n, mut v_n) = (0, 0, 0);
             let stickers = set
@@ -407,7 +444,13 @@ fn inspect_telegram_pack(state: State<'_, AppState>, link: String) -> Result<Ins
                         Kind::Static => st.file_id.clone(),
                         _ => st.thumbnail.as_ref().map(|t| t.file_id.clone()).unwrap_or_else(|| st.file_id.clone()),
                     };
-                    InspectSticker { index, preview_file_id, kind }
+                    InspectSticker {
+                        index,
+                        file_id: st.file_id.clone(),
+                        preview_file_id,
+                        kind,
+                        emoji: st.emoji.clone().unwrap_or_default(),
+                    }
                 })
                 .collect();
             Ok(InspectResp {
@@ -418,12 +461,6 @@ fn inspect_telegram_pack(state: State<'_, AppState>, link: String) -> Result<Ins
                 stickers,
             })
         }
-        TgSource::Proxy(base) => {
-            let resp = ureq::post(&format!("{base}/api/tg/inspect"))
-                .send_json(serde_json::json!({ "link": name }))
-                .map_err(|e| format!("Gagal hubungi server proxy: {e}"))?;
-            resp.into_json::<InspectResp>().map_err(|e| e.to_string())
-        }
     }
 }
 
@@ -431,21 +468,10 @@ fn inspect_telegram_pack(state: State<'_, AppState>, link: String) -> Result<Ins
 fn fetch_telegram_preview(state: State<'_, AppState>, file_id: String) -> Result<String, String> {
     let cfg = state.settings.lock().unwrap().clone();
     let bytes = match require_tg_source(&cfg)? {
+        TgSource::Proxy(base) => proxy_download_file(&base, &file_id)?,
         TgSource::Direct(client) => client.download(&file_id).map_err(|e| e.to_string())?,
-        TgSource::Proxy(base) => {
-            let resp = ureq::get(&format!("{base}/api/tg/file/{file_id}"))
-                .call()
-                .map_err(|e| e.to_string())?;
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf).map_err(|e| e.to_string())?;
-            buf
-        }
     };
-    let mime = if bytes.starts_with(b"\x89PNG") {
-        "image/png"
-    } else {
-        "image/webp"
-    };
+    let mime = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/webp" };
     Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
 }
 
@@ -463,40 +489,68 @@ async fn convert_tg_pack_local(
         let name = link::parse_pack_name(&link).map_err(|e| e.to_string())?;
         let author = if author.trim().is_empty() { "STIXK" } else { author.trim() };
 
-        let client = match require_tg_source(&cfg)? {
-            TgSource::Direct(c) => c,
-            TgSource::Proxy(_) => {
-                return Err("Untuk konversi lokal di HP tanpa server, isi Bot Token Telegram di tab Setelan.".into());
-            }
-        };
-        let set = client.get_sticker_set(&name).map_err(|e| e.to_string())?;
-        let chosen: Vec<_> = if indices.is_empty() {
-            set.stickers.iter().collect()
-        } else {
-            indices.iter().filter_map(|&i| set.stickers.get(i)).collect()
-        };
         let mut statics = Vec::new();
         let mut anims = Vec::new();
-        for st in chosen {
-            let raw = client.download(&st.file_id).map_err(|e| e.to_string())?;
-            let emoji = st.emoji.clone().unwrap_or_default();
-            match st.kind() {
-                Kind::Static => {
-                    let webp = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
-                    let tray = convert::tray_png(&raw).map_err(|e| e.to_string())?;
-                    statics.push((webp, tray, emoji));
+        let (pack_name, pack_title) = match require_tg_source(&cfg)? {
+            TgSource::Proxy(base) => {
+                // Fetches raw sticker files via proxy (token stays safely on server), converts locally on device!
+                let inspected = proxy_inspect(&base, &name)?;
+                let chosen: Vec<_> = if indices.is_empty() {
+                    inspected.stickers.iter().collect()
+                } else {
+                    indices.iter().filter_map(|&i| inspected.stickers.get(i)).collect()
+                };
+                for st in chosen {
+                    let fid = if st.file_id.is_empty() { &st.preview_file_id } else { &st.file_id };
+                    let raw = proxy_download_file(&base, fid)?;
+                    match st.kind.as_str() {
+                        "tgs" => {
+                            let (webp, tray) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
+                            anims.push((webp, tray, st.emoji.clone()));
+                        }
+                        "webm" => {
+                            let (webp, tray) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
+                            anims.push((webp, tray, st.emoji.clone()));
+                        }
+                        _ => {
+                            let webp = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
+                            let tray = convert::tray_png(&raw).map_err(|e| e.to_string())?;
+                            statics.push((webp, tray, st.emoji.clone()));
+                        }
+                    }
                 }
-                Kind::Animated => {
-                    let (webp, tray) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
-                    anims.push((webp, tray, emoji));
-                }
-                Kind::Video => {
-                    let (webp, tray) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
-                    anims.push((webp, tray, emoji));
-                }
+                (inspected.name, inspected.title)
             }
-        }
-        store_groups(&root, &set.name, &set.title, author, statics, anims)
+            TgSource::Direct(client) => {
+                let set = client.get_sticker_set(&name).map_err(|e| e.to_string())?;
+                let chosen: Vec<_> = if indices.is_empty() {
+                    set.stickers.iter().collect()
+                } else {
+                    indices.iter().filter_map(|&i| set.stickers.get(i)).collect()
+                };
+                for st in chosen {
+                    let raw = client.download(&st.file_id).map_err(|e| e.to_string())?;
+                    let emoji = st.emoji.clone().unwrap_or_default();
+                    match st.kind() {
+                        Kind::Static => {
+                            let webp = convert::static_to_wa(&raw).map_err(|e| e.to_string())?;
+                            let tray = convert::tray_png(&raw).map_err(|e| e.to_string())?;
+                            statics.push((webp, tray, emoji));
+                        }
+                        Kind::Animated => {
+                            let (webp, tray) = animated::tgs_to_wa(&raw).map_err(|e| e.to_string())?;
+                            anims.push((webp, tray, emoji));
+                        }
+                        Kind::Video => {
+                            let (webp, tray) = video::webm_to_wa(&raw).map_err(|e| e.to_string())?;
+                            anims.push((webp, tray, emoji));
+                        }
+                    }
+                }
+                (set.name, set.title)
+            }
+        };
+        store_groups(&root, &pack_name, &pack_title, author, statics, anims)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -511,7 +565,7 @@ async fn convert_files_to_wa_local(
 ) -> Result<ConvertResult, String> {
     let root = packs_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let title = if title.trim().is_empty() { "Pack Saya" } else { title.trim() };
+        let title = if title.trim().is_empty() { "My Pack" } else { title.trim() };
         let author = if author.trim().is_empty() { "STIXK" } else { author.trim() };
         let mut statics = Vec::new();
         let mut anims = Vec::new();
@@ -558,10 +612,10 @@ fn store_groups(
     }
 
     if saved.is_empty() {
-        return Err("WhatsApp butuh minimal 3 stiker per jenis (statis atau animasi).".into());
+        return Err("WhatsApp requires at least 3 stickers per type (static or animated).".into());
     }
     let total_st: usize = saved.iter().map(|p| p.sticker_count).sum();
-    let message = format!("Berhasil membuat {} pack ({total_st} stiker) di Koleksi.", saved.len());
+    let message = format!("Saved {} pack(s) ({total_st} stickers) to Library.", saved.len());
     Ok(ConvertResult { packs: saved, skipped, message })
 }
 
@@ -586,7 +640,7 @@ async fn convert_wa_to_tg_local(app: AppHandle, files: Vec<FilePayload>) -> Resu
             }
         }
         if inputs.is_empty() {
-            return Err("Tidak ada stiker yang bisa dikonversi.".into());
+            return Err("No convertible stickers found.".into());
         }
         let stickers: Vec<_> = inputs
             .iter()
@@ -608,14 +662,14 @@ async fn convert_wa_to_tg_local(app: AppHandle, files: Vec<FilePayload>) -> Resu
     .map_err(|e| e.to_string())?
 }
 
-/// Validasi pack sebelum Android JS bridge (`window.StixkAndroid.addPackToWhatsApp`) menembak Intent WA.
+/// Validates that the pack exists locally before Android JS bridge fires WhatsApp ENABLE_STICKER_PACK intent.
 #[tauri::command]
 fn get_pack_for_whatsapp(app: AppHandle, id: String) -> Result<SavedPack, String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("ID pack tidak valid".into());
+        return Err("Invalid pack ID".into());
     }
     let dir = packs_root(&app)?.join(&id);
-    read_saved_pack(&dir).ok_or_else(|| "Pack tidak ditemukan di penyimpanan lokal.".into())
+    read_saved_pack(&dir).ok_or_else(|| "Pack not found in local storage.".into())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -640,5 +694,5 @@ pub fn run() {
             get_pack_for_whatsapp,
         ])
         .run(tauri::generate_context!())
-        .expect("gagal menjalankan aplikasi STIXK");
+        .expect("failed to run STIXK app");
 }

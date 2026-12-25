@@ -1,5 +1,5 @@
-//! STIXK Android Mobile UI (Leptos 0.8 WASM, Liquid Glass).
-//! 3 tab khusus mobile: Konversi, Koleksi (simpan & impor langsung ke WhatsApp), Setelan.
+//! STIXK Android Mobile UI (Leptos 0.8 WASM, Liquid Glass, EN default + ID toggle).
+//! 3 mobile tabs: Convert, Library (local packs with 1-tap Add to WhatsApp), Settings.
 
 mod bridge;
 
@@ -9,6 +9,12 @@ use leptos::task::spawn_local;
 use std::collections::{BTreeSet, HashMap};
 use wasm_bindgen::JsCast;
 use web_sys::{Event, File, HtmlInputElement};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    En,
+    Id,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -29,6 +35,14 @@ enum SourceMode {
     LocalFiles,
 }
 
+#[inline]
+fn tr(lang: Lang, en: &'static str, id: &'static str) -> &'static str {
+    match lang {
+        Lang::En => en,
+        Lang::Id => id,
+    }
+}
+
 fn read_dark() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
@@ -36,6 +50,13 @@ fn read_dark() -> bool {
         .and_then(|el| el.get_attribute("data-theme"))
         .map(|v| v != "light")
         .unwrap_or(true)
+}
+
+fn read_lang() -> Lang {
+    let saved = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item("stixk-app-lang").ok().flatten());
+    if saved.as_deref() == Some("id") { Lang::Id } else { Lang::En }
 }
 
 fn apply_dark(dark: bool) {
@@ -50,6 +71,18 @@ fn apply_dark(dark: bool) {
     }
 }
 
+fn apply_lang(lang: Lang) {
+    let code = match lang { Lang::En => "en", Lang::Id => "id" };
+    if let Some(win) = web_sys::window() {
+        if let Some(el) = win.document().and_then(|d| d.document_element()) {
+            let _ = el.set_attribute("lang", code);
+        }
+        if let Ok(Some(st)) = win.local_storage() {
+            let _ = st.set_item("stixk-app-lang", code);
+        }
+    }
+}
+
 fn files_vec(list: Option<web_sys::FileList>) -> Vec<File> {
     let Some(l) = list else { return Vec::new() };
     (0..l.length()).filter_map(|i| l.get(i)).collect()
@@ -58,6 +91,7 @@ fn files_vec(list: Option<web_sys::FileList>) -> Vec<File> {
 #[component]
 fn App() -> impl IntoView {
     let (dark, set_dark) = signal(read_dark());
+    let (lang, set_lang) = signal(read_lang());
     let (tab, set_tab) = signal(Tab::Convert);
     let (dir, set_dir) = signal(Dir::TgToWa);
     let (source_mode, set_source_mode) = signal(SourceMode::TgLink);
@@ -66,7 +100,7 @@ fn App() -> impl IntoView {
     let (settings, set_settings) = signal(AppSettings::default());
     let (settings_msg, set_settings_msg) = signal(Option::<String>::None);
 
-    // Saved Packs (Koleksi)
+    // Saved Packs (Library)
     let (saved_packs, set_saved_packs) = signal(Vec::<SavedPack>::new());
     let (lib_msg, set_lib_msg) = signal(Option::<(bool, String)>::None);
 
@@ -82,7 +116,7 @@ fn App() -> impl IntoView {
     let (conv_res, set_conv_res) = signal(Option::<ConvertResult>::None);
 
     // Local Files -> WA
-    let (local_title, set_local_title) = signal(String::from("Pack Saya"));
+    let (local_title, set_local_title) = signal(String::from("My Pack"));
     let (local_files, set_local_files) = signal_local(Vec::<File>::new());
     let (local_busy, set_local_busy) = signal(false);
     let (local_err, set_local_err) = signal(Option::<String>::None);
@@ -97,7 +131,6 @@ fn App() -> impl IntoView {
     let local_input_ref = NodeRef::<leptos::html::Input>::new();
     let wa_input_ref = NodeRef::<leptos::html::Input>::new();
 
-    // Load initial settings + saved library
     Effect::new(move |_| {
         spawn_local(async move {
             let s = bridge::get_settings().await;
@@ -119,10 +152,27 @@ fn App() -> impl IntoView {
         apply_dark(next);
     };
 
+    let toggle_lang = move |_| {
+        let next = match lang.get() {
+            Lang::En => Lang::Id,
+            Lang::Id => Lang::En,
+        };
+        set_lang.set(next);
+        apply_lang(next);
+    };
+
     let run_inspect = move |raw: String| {
+        let l = lang.get();
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
-            set_inspect_err.set(Some("Tempel link pack Telegram dulu (contoh: t.me/addstickers/Animals).".into()));
+            set_inspect_err.set(Some(
+                tr(
+                    l,
+                    "Paste a Telegram pack link first (example: t.me/addstickers/Animals).",
+                    "Tempel link pack Telegram dulu (contoh: t.me/addstickers/Animals).",
+                )
+                .into(),
+            ));
             return;
         }
         set_inspect_err.set(None);
@@ -136,7 +186,6 @@ fn App() -> impl IntoView {
                     set_selected.set(all);
                     let ids: Vec<String> = resp.stickers.iter().take(24).map(|s| s.preview_file_id.clone()).collect();
                     set_pack.set(Some(resp));
-                    // Load previews lazily
                     for fid in ids {
                         let f_clone = fid.clone();
                         spawn_local(async move {
@@ -157,10 +206,18 @@ fn App() -> impl IntoView {
     };
 
     let do_convert_tg = move |auto_import_wa: bool| {
+        let l = lang.get();
         let Some(p) = pack.get() else { return };
         let idxs: Vec<usize> = selected.get().into_iter().collect();
         if idxs.len() < 3 {
-            set_conv_err.set(Some("Pilih minimal 3 stiker untuk membuat pack WhatsApp.".into()));
+            set_conv_err.set(Some(
+                tr(
+                    l,
+                    "Select at least 3 stickers to create a WhatsApp pack.",
+                    "Pilih minimal 3 stiker untuk membuat pack WhatsApp.",
+                )
+                .into(),
+            ));
             return;
         }
         let author = {
@@ -192,9 +249,17 @@ fn App() -> impl IntoView {
     };
 
     let do_convert_local = move |auto_import_wa: bool| {
+        let l = lang.get();
         let files = local_files.get();
         if files.len() < 3 {
-            set_local_err.set(Some("Pilih minimal 3 file (PNG, JPG, WebP, GIF, .tgs, .webm).".into()));
+            set_local_err.set(Some(
+                tr(
+                    l,
+                    "Select at least 3 files (PNG, JPG, WebP, GIF, .tgs, .webm).",
+                    "Pilih minimal 3 file (PNG, JPG, WebP, GIF, .tgs, .webm).",
+                )
+                .into(),
+            ));
             return;
         }
         let title = local_title.get();
@@ -226,9 +291,17 @@ fn App() -> impl IntoView {
     };
 
     let do_convert_wa_to_tg = move |_| {
+        let l = lang.get();
         let files = wa_files.get();
         if files.is_empty() {
-            set_wa_err.set(Some("Pilih minimal 1 file .wastickers atau gambar (.webp, .png, .jpg).".into()));
+            set_wa_err.set(Some(
+                tr(
+                    l,
+                    "Select at least 1 .wastickers pack or image (.webp, .png, .jpg).",
+                    "Pilih minimal 1 file .wastickers atau gambar (.webp, .png, .jpg).",
+                )
+                .into(),
+            ));
             return;
         }
         set_wa_err.set(None);
@@ -251,29 +324,50 @@ fn App() -> impl IntoView {
                     <div>
                         <span class="app-brand-name">"STIXK"</span>
                         <span class="app-brand-sub">
-                            {if bridge::is_tauri() { "Android Native" } else { "Pratinjau Mobile" }}
+                            {move || if bridge::is_tauri() {
+                                tr(lang.get(), "Prism v0.1.0", "Prism v0.1.0")
+                            } else {
+                                tr(lang.get(), "Mobile Preview", "Pratinjau Mobile")
+                            }}
                         </span>
                     </div>
                 </div>
-                <button
-                    type="button"
-                    class="glass-icon-btn"
-                    aria-pressed=move || dark.get().to_string()
-                    on:click=toggle_theme
-                >
-                    {move || if dark.get() { "Kaca Terang" } else { "Kaca Gelap" }}
-                </button>
+                <div style="display:flex;gap:0.4rem">
+                    <button
+                        type="button"
+                        class="glass-icon-btn mono"
+                        aria-label="Switch language between English and Indonesian"
+                        on:click=toggle_lang
+                    >
+                        {move || match lang.get() { Lang::En => "EN", Lang::Id => "ID" }}
+                    </button>
+                    <button
+                        type="button"
+                        class="glass-icon-btn"
+                        aria-pressed=move || dark.get().to_string()
+                        on:click=toggle_theme
+                    >
+                        {move || match (lang.get(), dark.get()) {
+                            (Lang::En, true) => "Light",
+                            (Lang::En, false) => "Dark",
+                            (Lang::Id, true) => "Terang",
+                            (Lang::Id, false) => "Gelap",
+                        }}
+                    </button>
+                </div>
             </header>
 
             <main class="app-main">
                 {move || match tab.get() {
                     Tab::Convert => view! {
                         <section>
-                            <h1 class="screen-title">"Konversi Stiker"</h1>
-                            <p class="screen-sub">"Ubah pack lalu simpan atau impor langsung ke WhatsApp."</p>
+                            <h1 class="screen-title">{move || tr(lang.get(), "Convert Stickers", "Konversi Stiker")}</h1>
+                            <p class="screen-sub">
+                                {move || tr(lang.get(), "Convert packs, save locally, or add directly to WhatsApp.", "Ubah pack lalu simpan atau impor langsung ke WhatsApp.")}
+                            </p>
                         </section>
 
-                        <div class="segment-track" role="tablist" aria-label="Arah konversi">
+                        <div class="segment-track" role="tablist" aria-label="Conversion direction">
                             <button
                                 type="button"
                                 role="tab"
@@ -282,7 +376,7 @@ fn App() -> impl IntoView {
                                 aria-selected=move || (dir.get() == Dir::TgToWa).to_string()
                                 on:click=move |_| set_dir.set(Dir::TgToWa)
                             >
-                                "Telegram ke WA"
+                                {move || tr(lang.get(), "Telegram to WA", "Telegram ke WA")}
                             </button>
                             <button
                                 type="button"
@@ -292,14 +386,14 @@ fn App() -> impl IntoView {
                                 aria-selected=move || (dir.get() == Dir::WaToTg).to_string()
                                 on:click=move |_| set_dir.set(Dir::WaToTg)
                             >
-                                "WA ke Telegram"
+                                {move || tr(lang.get(), "WA to Telegram", "WA ke Telegram")}
                             </button>
                         </div>
 
                         {move || match dir.get() {
                             Dir::TgToWa => view! {
-                                <section class="glass-card" aria-label="Sumber stiker untuk WhatsApp">
-                                    <div class="sub-pills" role="tablist" aria-label="Pilih sumber">
+                                <section class="glass-card" aria-label="Sticker source for WhatsApp">
+                                    <div class="sub-pills" role="tablist" aria-label="Input source">
                                         <button
                                             type="button"
                                             role="tab"
@@ -307,7 +401,7 @@ fn App() -> impl IntoView {
                                             aria-selected=move || (source_mode.get() == SourceMode::TgLink).to_string()
                                             on:click=move |_| set_source_mode.set(SourceMode::TgLink)
                                         >
-                                            "Link Telegram"
+                                            {move || tr(lang.get(), "Telegram Link", "Link Telegram")}
                                         </button>
                                         <button
                                             type="button"
@@ -316,7 +410,7 @@ fn App() -> impl IntoView {
                                             aria-selected=move || (source_mode.get() == SourceMode::LocalFiles).to_string()
                                             on:click=move |_| set_source_mode.set(SourceMode::LocalFiles)
                                         >
-                                            "File di HP"
+                                            {move || tr(lang.get(), "Device Files", "File di HP")}
                                         </button>
                                     </div>
 
@@ -324,7 +418,7 @@ fn App() -> impl IntoView {
                                         SourceMode::TgLink => view! {
                                             <form on:submit=move |ev| { ev.prevent_default(); run_inspect(tg_link.get()); }>
                                                 <div class="field">
-                                                    <label for="m-tg-link">"Link pack Telegram"</label>
+                                                    <label for="m-tg-link">{move || tr(lang.get(), "Telegram pack link", "Link pack Telegram")}</label>
                                                     <div class="input-inline">
                                                         <input
                                                             id="m-tg-link"
@@ -341,10 +435,17 @@ fn App() -> impl IntoView {
                                                             data-tone="tg"
                                                             disabled=move || inspect_busy.get()
                                                         >
-                                                            {move || if inspect_busy.get() { "Muat..." } else { "Muat" }}
+                                                            {move || match (lang.get(), inspect_busy.get()) {
+                                                                (Lang::En, true) => "Load...",
+                                                                (Lang::En, false) => "Load",
+                                                                (Lang::Id, true) => "Muat...",
+                                                                (Lang::Id, false) => "Muat",
+                                                            }}
                                                         </button>
                                                     </div>
-                                                    <p class="field-hint">"Statis .webp, animasi .tgs, dan video .webm didukung penuh."</p>
+                                                    <p class="field-hint">
+                                                        {move || tr(lang.get(), "Supports static .webp, animated .tgs, and .webm video stickers.", "Statis .webp, animasi .tgs, dan video .webm didukung penuh.")}
+                                                    </p>
                                                 </div>
                                             </form>
 
@@ -358,7 +459,7 @@ fn App() -> impl IntoView {
                                                         run_inspect(u);
                                                     }
                                                 >
-                                                    "Animals (statis)"
+                                                    {move || tr(lang.get(), "Animals (static)", "Animals (statis)")}
                                                 </button>
                                                 <button
                                                     type="button"
@@ -376,7 +477,7 @@ fn App() -> impl IntoView {
 
                                         SourceMode::LocalFiles => view! {
                                             <div class="picker-box">
-                                                <p>"Pilih minimal 3 gambar, GIF, .tgs, atau .webm dari penyimpanan HP."</p>
+                                                <p>{move || tr(lang.get(), "Choose at least 3 images, GIFs, .tgs, or .webm files from your phone.", "Pilih minimal 3 gambar, GIF, .tgs, atau .webm dari penyimpanan HP.")}</p>
                                                 <input
                                                     node_ref=local_input_ref
                                                     id="m-local-files"
@@ -403,12 +504,12 @@ fn App() -> impl IntoView {
                                                         }
                                                     }
                                                 >
-                                                    "Pilih File Stiker"
+                                                    {move || tr(lang.get(), "Pick Sticker Files", "Pilih File Stiker")}
                                                 </button>
                                             </div>
 
                                             <div class="field" style="margin-top:0.75rem">
-                                                <label for="m-pack-title">"Nama pack WhatsApp"</label>
+                                                <label for="m-pack-title">{move || tr(lang.get(), "WhatsApp pack title", "Nama pack WhatsApp")}</label>
                                                 <input
                                                     id="m-pack-title"
                                                     type="text"
@@ -432,7 +533,7 @@ fn App() -> impl IntoView {
                                                                         class="btn-danger-glass"
                                                                         on:click=move |_| set_local_files.update(|v| { if i < v.len() { v.remove(i); } })
                                                                     >
-                                                                        "Hapus"
+                                                                        {move || tr(lang.get(), "Remove", "Hapus")}
                                                                     </button>
                                                                 </li>
                                                             }
@@ -443,17 +544,20 @@ fn App() -> impl IntoView {
 
                                             {move || local_busy.get().then(|| view! {
                                                 <div class="notice" role="status" style="margin-top:0.75rem">
-                                                    <span><strong>"Proses:"</strong>"Mengonversi stiker secara lokal..."</span>
+                                                    <span>
+                                                        <strong>{move || tr(lang.get(), "Working:", "Proses:")}</strong>
+                                                        {move || tr(lang.get(), "Converting stickers on device...", "Mengonversi stiker secara lokal...")}
+                                                    </span>
                                                 </div>
                                             })}
                                             {move || local_err.get().map(|e| view! {
                                                 <div class="notice" data-kind="error" role="alert" style="margin-top:0.75rem">
-                                                    <span><strong>"Gagal:"</strong>{e}</span>
+                                                    <span><strong>{move || tr(lang.get(), "Error:", "Gagal:")}</strong>{e}</span>
                                                 </div>
                                             })}
                                             {move || local_res.get().map(|r| view! {
                                                 <div class="notice" data-kind="ok-wa" role="status" style="margin-top:0.75rem">
-                                                    <span><strong>"Selesai:"</strong>{r.message}</span>
+                                                    <span><strong>{move || tr(lang.get(), "Done:", "Selesai:")}</strong>{r.message}</span>
                                                 </div>
                                             })}
 
@@ -465,7 +569,7 @@ fn App() -> impl IntoView {
                                                     disabled=move || local_busy.get() || local_files.get().len() < 3
                                                     on:click=move |_| do_convert_local(true)
                                                 >
-                                                    "Tambah ke WhatsApp"
+                                                    {move || tr(lang.get(), "Add to WhatsApp", "Tambah ke WhatsApp")}
                                                 </button>
                                                 <button
                                                     type="button"
@@ -473,49 +577,54 @@ fn App() -> impl IntoView {
                                                     disabled=move || local_busy.get() || local_files.get().len() < 3
                                                     on:click=move |_| do_convert_local(false)
                                                 >
-                                                    "Simpan ke Koleksi"
+                                                    {move || tr(lang.get(), "Save to Library", "Simpan ke Koleksi")}
                                                 </button>
                                             </div>
                                         }.into_any(),
                                     }}
                                 </section>
 
-                                // Telegram Pack Result Sheet
                                 {move || (source_mode.get() == SourceMode::TgLink).then(|| view! {
                                     {move || inspect_busy.get().then(|| view! {
                                         <div class="notice" role="status">
-                                            <span><strong>"Memuat:"</strong>"Mengambil daftar stiker dari Telegram..."</span>
+                                            <span>
+                                                <strong>{move || tr(lang.get(), "Loading:", "Memuat:")}</strong>
+                                                {move || tr(lang.get(), "Fetching sticker pack from Telegram...", "Mengambil daftar stiker dari Telegram...")}
+                                            </span>
                                         </div>
                                     })}
                                     {move || inspect_err.get().map(|e| view! {
                                         <div class="notice" data-kind="error" role="alert">
-                                            <span><strong>"Gagal:"</strong>{e}</span>
+                                            <span><strong>{move || tr(lang.get(), "Error:", "Gagal:")}</strong>{e}</span>
                                         </div>
                                     })}
 
                                     {move || match pack.get() {
                                         None if !inspect_busy.get() => view! {
                                             <section class="glass-card empty-card">
-                                                <h2>"Belum ada pack dimuat"</h2>
-                                                <p>"Tempel link Telegram di atas untuk melihat pratinjau stiker, lalu ketuk Tambah ke WhatsApp."</p>
+                                                <h2>{move || tr(lang.get(), "No pack loaded yet", "Belum ada pack dimuat")}</h2>
+                                                <p>
+                                                    {move || tr(lang.get(), "Paste a Telegram link above to preview stickers and tap Add to WhatsApp.", "Tempel link Telegram di atas untuk melihat pratinjau stiker, lalu ketuk Tambah ke WhatsApp.")}
+                                                </p>
                                             </section>
                                         }.into_any(),
                                         None => ().into_any(),
                                         Some(p) => {
                                             let title = p.title.clone();
                                             let total = p.total;
+                                            let s_cnt = p.counts.static_count;
+                                            let a_cnt = p.counts.animated_count;
+                                            let v_cnt = p.counts.video_count;
                                             let stickers = p.stickers.clone();
                                             let all_set: BTreeSet<usize> = stickers.iter().map(|s| s.index).collect();
-                                            let summary = format!(
-                                                "{} total ({} statis, {} .tgs, {} .webm)",
-                                                total, p.counts.static_count, p.counts.animated_count, p.counts.video_count
-                                            );
                                             view! {
                                                 <section class="glass-card">
                                                     <div class="pack-head-row">
                                                         <div>
                                                             <h2>{title}</h2>
-                                                            <p class="pack-meta-line mono">{summary}</p>
+                                                            <p class="pack-meta-line mono">
+                                                                {move || format!("{total} total ({s_cnt} {}, {a_cnt} .tgs, {v_cnt} .webm)", tr(lang.get(), "static", "statis"))}
+                                                            </p>
                                                         </div>
                                                         <span class="mono" style="font-size:0.8rem;font-weight:700">
                                                             {move || format!("{}/{}", selected.get().len(), total)}
@@ -530,7 +639,12 @@ fn App() -> impl IntoView {
                                                             disabled=move || conv_busy.get() || selected.get().len() < 3
                                                             on:click=move |_| do_convert_tg(true)
                                                         >
-                                                            {move || if conv_busy.get() { "Mengonversi..." } else { "Tambah ke WhatsApp" }}
+                                                            {move || match (lang.get(), conv_busy.get()) {
+                                                                (Lang::En, true) => "Converting...",
+                                                                (Lang::En, false) => "Add to WhatsApp",
+                                                                (Lang::Id, true) => "Mengonversi...",
+                                                                (Lang::Id, false) => "Tambah ke WhatsApp",
+                                                            }}
                                                         </button>
                                                         <button
                                                             type="button"
@@ -538,23 +652,26 @@ fn App() -> impl IntoView {
                                                             disabled=move || conv_busy.get() || selected.get().len() < 3
                                                             on:click=move |_| do_convert_tg(false)
                                                         >
-                                                            "Simpan Saja"
+                                                            {move || tr(lang.get(), "Save Only", "Simpan Saja")}
                                                         </button>
                                                     </div>
 
                                                     {move || conv_busy.get().then(|| view! {
                                                         <div class="notice" role="status" style="margin-top:0.75rem">
-                                                            <span><strong>"Proses:"</strong>"Mengonversi stiker dan menyiapkan paket WhatsApp..."</span>
+                                                            <span>
+                                                                <strong>{move || tr(lang.get(), "Working:", "Proses:")}</strong>
+                                                                {move || tr(lang.get(), "Converting stickers and preparing WhatsApp pack...", "Mengonversi stiker dan menyiapkan paket WhatsApp...")}
+                                                            </span>
                                                         </div>
                                                     })}
                                                     {move || conv_err.get().map(|e| view! {
                                                         <div class="notice" data-kind="error" role="alert" style="margin-top:0.75rem">
-                                                            <span><strong>"Gagal:"</strong>{e}</span>
+                                                            <span><strong>{move || tr(lang.get(), "Error:", "Gagal:")}</strong>{e}</span>
                                                         </div>
                                                     })}
                                                     {move || conv_res.get().map(|r| view! {
                                                         <div class="notice" data-kind="ok-wa" role="status" style="margin-top:0.75rem">
-                                                            <span><strong>"Selesai:"</strong>{r.message}</span>
+                                                            <span><strong>{move || tr(lang.get(), "Done:", "Selesai:")}</strong>{r.message}</span>
                                                         </div>
                                                     })}
 
@@ -564,27 +681,23 @@ fn App() -> impl IntoView {
                                                             class="btn-glass"
                                                             on:click=move |_| set_selected.set(all_set.clone())
                                                         >
-                                                            "Pilih semua"
+                                                            {move || tr(lang.get(), "Select all", "Pilih semua")}
                                                         </button>
                                                         <button
                                                             type="button"
                                                             class="btn-glass"
                                                             on:click=move |_| set_selected.set(BTreeSet::new())
                                                         >
-                                                            "Batal pilih"
+                                                            {move || tr(lang.get(), "Clear", "Batal pilih")}
                                                         </button>
                                                     </div>
 
-                                                    <div class="sticker-grid-mobile" role="group" aria-label="Pilih stiker">
+                                                    <div class="sticker-grid-mobile" role="group" aria-label="Select stickers">
                                                         {stickers.into_iter().map(|s| {
                                                             let idx = s.index;
                                                             let fid = s.preview_file_id.clone();
-                                                            let kind = match s.kind.as_str() {
-                                                                "tgs" => ".tgs",
-                                                                "webm" => ".webm",
-                                                                _ => "Statis",
-                                                            };
-                                                            let alt = format!("Stiker #{}", idx + 1);
+                                                            let kind_raw = s.kind.clone();
+                                                            let alt = format!("Sticker #{}", idx + 1);
                                                             view! {
                                                                 <button
                                                                     type="button"
@@ -608,9 +721,15 @@ fn App() -> impl IntoView {
                                                                         />
                                                                     </span>
                                                                     <span class="cell-meta">
-                                                                        <span class="mono">{kind}</span>
+                                                                        <span class="mono">
+                                                                            {move || match kind_raw.as_str() {
+                                                                                "tgs" => ".tgs",
+                                                                                "webm" => ".webm",
+                                                                                _ => tr(lang.get(), "Static", "Statis"),
+                                                                            }}
+                                                                        </span>
                                                                         <span class="cell-check">
-                                                                            {move || if selected.get().contains(&idx) { "Ya" } else { "" }}
+                                                                            {move || if selected.get().contains(&idx) { tr(lang.get(), "On", "Ya") } else { "" }}
                                                                         </span>
                                                                     </span>
                                                                 </button>
@@ -625,9 +744,9 @@ fn App() -> impl IntoView {
                             }.into_any(),
 
                             Dir::WaToTg => view! {
-                                <section class="glass-card" aria-label="Konversi WhatsApp ke Telegram">
+                                <section class="glass-card" aria-label="Convert WhatsApp to Telegram">
                                     <div class="picker-box">
-                                        <p>"Pilih file .wastickers atau gambar (.webp, .png, .jpg) untuk dikemas menjadi zip siap kirim ke @Stickers Telegram."</p>
+                                        <p>{move || tr(lang.get(), "Pick a .wastickers pack or images (.webp, .png, .jpg) to build a Telegram-ready zip for @Stickers.", "Pilih file .wastickers atau gambar (.webp, .png, .jpg) untuk dikemas menjadi zip siap kirim ke @Stickers Telegram.")}</p>
                                         <input
                                             node_ref=wa_input_ref
                                             id="m-wa-files"
@@ -654,7 +773,7 @@ fn App() -> impl IntoView {
                                                 }
                                             }
                                         >
-                                            "Pilih .wastickers / Gambar"
+                                            {move || tr(lang.get(), "Pick .wastickers / Images", "Pilih .wastickers / Gambar")}
                                         </button>
                                     </div>
 
@@ -672,7 +791,7 @@ fn App() -> impl IntoView {
                                                                 class="btn-danger-glass"
                                                                 on:click=move |_| set_wa_files.update(|v| { if i < v.len() { v.remove(i); } })
                                                             >
-                                                                "Hapus"
+                                                                {move || tr(lang.get(), "Remove", "Hapus")}
                                                             </button>
                                                         </li>
                                                     }
@@ -683,24 +802,32 @@ fn App() -> impl IntoView {
 
                                     {move || wa_busy.get().then(|| view! {
                                         <div class="notice" role="status" style="margin-top:0.75rem">
-                                            <span><strong>"Proses:"</strong>"Mengonversi ke format Telegram..."</span>
+                                            <span>
+                                                <strong>{move || tr(lang.get(), "Working:", "Proses:")}</strong>
+                                                {move || tr(lang.get(), "Converting to Telegram format...", "Mengonversi ke format Telegram...")}
+                                            </span>
                                         </div>
                                     })}
                                     {move || wa_err.get().map(|e| view! {
                                         <div class="notice" data-kind="error" role="alert" style="margin-top:0.75rem">
-                                            <span><strong>"Gagal:"</strong>{e}</span>
+                                            <span><strong>{move || tr(lang.get(), "Error:", "Gagal:")}</strong>{e}</span>
                                         </div>
                                     })}
                                     {move || wa_res.get().map(|r| {
-                                        let info = match r.saved_path {
-                                            Some(ref p) => format!("{} ({} stiker) tersimpan di {p}", r.filename, r.stickers),
-                                            None => format!("{} ({} stiker) siap diupload ke @Stickers", r.filename, r.stickers),
-                                        };
+                                        let rc = r.clone();
                                         view! {
                                             <div class="notice" data-kind="ok-tg" role="status" style="margin-top:0.75rem">
-                                                <span><strong>"Selesai:"</strong>{info}</span>
+                                                <span>
+                                                    <strong>{move || tr(lang.get(), "Done:", "Selesai:")}</strong>
+                                                    {move || match (&rc.saved_path, lang.get()) {
+                                                        (Some(p), Lang::En) => format!("{} ({} stickers) saved to {p}", rc.filename, rc.stickers),
+                                                        (Some(p), Lang::Id) => format!("{} ({} stiker) tersimpan di {p}", rc.filename, rc.stickers),
+                                                        (None, Lang::En) => format!("{} ({} stickers) ready for @Stickers", rc.filename, rc.stickers),
+                                                        (None, Lang::Id) => format!("{} ({} stiker) siap diupload ke @Stickers", rc.filename, rc.stickers),
+                                                    }}
+                                                </span>
                                                 <a class="btn-glass" href="https://t.me/Stickers" target="_blank" rel="noopener noreferrer">
-                                                    "Buka @Stickers di Telegram"
+                                                    {move || tr(lang.get(), "Open @Stickers on Telegram", "Buka @Stickers di Telegram")}
                                                 </a>
                                             </div>
                                         }
@@ -714,7 +841,12 @@ fn App() -> impl IntoView {
                                             disabled=move || wa_busy.get() || wa_files.get().is_empty()
                                             on:click=do_convert_wa_to_tg
                                         >
-                                            {move || if wa_busy.get() { "Mengonversi..." } else { "Konversi ke Zip Telegram" }}
+                                            {move || match (lang.get(), wa_busy.get()) {
+                                                (Lang::En, true) => "Converting...",
+                                                (Lang::En, false) => "Convert to Telegram Zip",
+                                                (Lang::Id, true) => "Mengonversi...",
+                                                (Lang::Id, false) => "Konversi ke Zip Telegram",
+                                            }}
                                         </button>
                                     </div>
                                 </section>
@@ -724,13 +856,18 @@ fn App() -> impl IntoView {
 
                     Tab::Library => view! {
                         <section>
-                            <h1 class="screen-title">"Koleksi Pack"</h1>
-                            <p class="screen-sub">"Pack tersimpan di HP, siap 1-tap Tambah ke WhatsApp kapan saja."</p>
+                            <h1 class="screen-title">{move || tr(lang.get(), "Pack Library", "Koleksi Pack")}</h1>
+                            <p class="screen-sub">
+                                {move || tr(lang.get(), "Converted packs stored on your phone for 1-tap Add to WhatsApp.", "Pack tersimpan di HP, siap 1-tap Tambah ke WhatsApp kapan saja.")}
+                            </p>
                         </section>
 
                         {move || lib_msg.get().map(|(ok, msg)| view! {
                             <div class="notice" data-kind=if ok { "ok-wa" } else { "error" } role="status">
-                                <span><strong>{if ok { "Info:" } else { "Gagal:" }}</strong>{msg}</span>
+                                <span>
+                                    <strong>{move || if ok { tr(lang.get(), "Info:", "Info:") } else { tr(lang.get(), "Error:", "Gagal:") }}</strong>
+                                    {msg}
+                                </span>
                             </div>
                         })}
 
@@ -739,8 +876,8 @@ fn App() -> impl IntoView {
                             if list.is_empty() {
                                 view! {
                                     <section class="glass-card empty-card">
-                                        <h2>"Belum ada pack tersimpan"</h2>
-                                        <p>"Konversi pack dari Telegram atau file lokal terlebih dulu, nanti hasilnya muncul di rak ini."</p>
+                                        <h2>{move || tr(lang.get(), "No saved packs yet", "Belum ada pack tersimpan")}</h2>
+                                        <p>{move || tr(lang.get(), "Convert a pack from Telegram or device files first and it will appear here.", "Konversi pack dari Telegram atau file lokal terlebih dulu, nanti hasilnya muncul di rak ini.")}</p>
                                         <div class="btn-row">
                                             <button
                                                 type="button"
@@ -748,7 +885,7 @@ fn App() -> impl IntoView {
                                                 data-tone="wa"
                                                 on:click=move |_| set_tab.set(Tab::Convert)
                                             >
-                                                "Mulai Konversi"
+                                                {move || tr(lang.get(), "Start Converting", "Mulai Konversi")}
                                             </button>
                                         </div>
                                     </section>
@@ -760,17 +897,24 @@ fn App() -> impl IntoView {
                                             let id_wa = p.id.clone();
                                             let id_exp = p.id.clone();
                                             let id_del = p.id.clone();
-                                            let kind = if p.animated { "Animasi" } else { "Statis" };
-                                            let meta = format!("{} stiker, {}, oleh {}", p.sticker_count, kind, p.author);
+                                            let count = p.sticker_count;
+                                            let is_anim = p.animated;
+                                            let author = p.author.clone();
+                                            let title_alt = format!("Icon {}", p.title);
                                             view! {
                                                 <article class="glass-card saved-pack-card">
                                                     <div class="saved-pack-top">
                                                         <span class="checker-well">
-                                                            <img src=p.tray_data_url width="62" height="62" alt=format!("Ikon {}", p.title) />
+                                                            <img src=p.tray_data_url width="62" height="62" alt=title_alt />
                                                         </span>
                                                         <div class="saved-pack-info">
                                                             <h2>{p.title}</h2>
-                                                            <p class="mono">{meta}</p>
+                                                            <p class="mono">
+                                                                {move || match lang.get() {
+                                                                    Lang::En => format!("{count} stickers, {}, by {author}", if is_anim { "Animated" } else { "Static" }),
+                                                                    Lang::Id => format!("{count} stiker, {}, oleh {author}", if is_anim { "Animasi" } else { "Statis" }),
+                                                                }}
+                                                            </p>
                                                         </div>
                                                     </div>
                                                     <div class="btn-row" style="margin-top:0">
@@ -788,7 +932,7 @@ fn App() -> impl IntoView {
                                                                 });
                                                             }
                                                         >
-                                                            "Tambah ke WA"
+                                                            {move || tr(lang.get(), "Add to WA", "Tambah ke WA")}
                                                         </button>
                                                         <button
                                                             type="button"
@@ -803,7 +947,7 @@ fn App() -> impl IntoView {
                                                                 });
                                                             }
                                                         >
-                                                            "Ekspor .wastickers"
+                                                            {move || tr(lang.get(), "Export .wastickers", "Ekspor .wastickers")}
                                                         </button>
                                                         <button
                                                             type="button"
@@ -816,7 +960,7 @@ fn App() -> impl IntoView {
                                                                 });
                                                             }
                                                         >
-                                                            "Hapus"
+                                                            {move || tr(lang.get(), "Delete", "Hapus")}
                                                         </button>
                                                     </div>
                                                 </article>
@@ -830,13 +974,15 @@ fn App() -> impl IntoView {
 
                     Tab::Settings => view! {
                         <section>
-                            <h1 class="screen-title">"Setelan"</h1>
-                            <p class="screen-sub">"Atur sumber unduh Telegram dan nama pembuat pack bawaan."</p>
+                            <h1 class="screen-title">{move || tr(lang.get(), "Settings", "Setelan")}</h1>
+                            <p class="screen-sub">
+                                {move || tr(lang.get(), "Configure default pack author and STIXK proxy server.", "Atur nama pembuat pack bawaan dan server proxy STIXK.")}
+                            </p>
                         </section>
 
                         <section class="glass-card">
                             <div class="field">
-                                <label for="set-author">"Nama pembuat pack default"</label>
+                                <label for="set-author">{move || tr(lang.get(), "Default pack author", "Nama pembuat pack default")}</label>
                                 <input
                                     id="set-author"
                                     type="text"
@@ -848,33 +994,47 @@ fn App() -> impl IntoView {
                             </div>
 
                             <div class="field">
-                                <label for="set-token">"Bot Token Telegram (opsional, disimpan lokal di HP)"</label>
-                                <input
-                                    id="set-token"
-                                    type="password"
-                                    class="glass-input"
-                                    placeholder="123456789:AAH..."
-                                    prop:value=move || settings.get().tg_bot_token
-                                    on:input=move |ev| set_settings.update(|s| s.tg_bot_token = event_target_value(&ev))
-                                />
-                                <p class="field-hint">"Jika diisi, aplikasi mengambil pack Telegram langsung dari HP tanpa server perantara."</p>
-                            </div>
-
-                            <div class="field">
-                                <label for="set-server">"URL Server STIXK (opsional jika tidak pakai token lokal)"</label>
+                                <label for="set-server">{move || tr(lang.get(), "STIXK Proxy Server URL", "URL Server Proxy STIXK")}</label>
                                 <input
                                     id="set-server"
                                     type="url"
                                     class="glass-input"
-                                    placeholder="https://server-stixk-anda.example"
+                                    placeholder="https://your-stixk-server.example"
                                     prop:value=move || settings.get().server_url
                                     on:input=move |ev| set_settings.update(|s| s.server_url = event_target_value(&ev))
                                 />
+                                <p class="field-hint">
+                                    {move || tr(
+                                        lang.get(),
+                                        "Fetches Telegram packs through your server so your Bot Token never leaves the server. Sticker conversion still runs locally on your phone.",
+                                        "Mengambil pack Telegram lewat server agar Bot Token tetap aman di server. Konversi stiker tetap berjalan lokal di HP.",
+                                    )}
+                                </p>
                             </div>
+
+                            <details style="margin-top:0.85rem">
+                                <summary style="font-size:0.82rem;font-weight:700;color:var(--muted);min-height:44px;display:flex;align-items:center">
+                                    {move || tr(lang.get(), "Advanced: Personal Telegram Bot Token (optional)", "Lanjutan: Bot Token Telegram Pribadi (opsional)")}
+                                </summary>
+                                <div class="field" style="margin-top:0.4rem">
+                                    <label for="set-token">{move || tr(lang.get(), "Personal Bot Token", "Bot Token Pribadi")}</label>
+                                    <input
+                                        id="set-token"
+                                        type="password"
+                                        class="glass-input"
+                                        placeholder="123456789:AAH..."
+                                        prop:value=move || settings.get().tg_bot_token
+                                        on:input=move |ev| set_settings.update(|s| s.tg_bot_token = event_target_value(&ev))
+                                    />
+                                    <p class="field-hint">
+                                        {move || tr(lang.get(), "Only used if Proxy Server URL is empty.", "Hanya dipakai jika URL Server Proxy dikosongkan.")}
+                                    </p>
+                                </div>
+                            </details>
 
                             {move || settings_msg.get().map(|m| view! {
                                 <div class="notice" data-kind="ok-tg" role="status" style="margin-top:0.75rem">
-                                    <span><strong>"Tersimpan:"</strong>{m}</span>
+                                    <span><strong>{move || tr(lang.get(), "Saved:", "Tersimpan:")}</strong>{m}</span>
                                 </div>
                             })}
 
@@ -884,27 +1044,40 @@ fn App() -> impl IntoView {
                                     class="btn-action"
                                     data-tone="tg"
                                     on:click=move |_| {
+                                        let l = lang.get();
                                         let s = settings.get();
                                         spawn_local(async move {
                                             match bridge::save_settings(&s).await {
-                                                Ok(()) => set_settings_msg.set(Some("Pengaturan diperbarui.".into())),
+                                                Ok(()) => set_settings_msg.set(Some(
+                                                    tr(l, "Settings saved.", "Pengaturan diperbarui.").into()
+                                                )),
                                                 Err(e) => set_settings_msg.set(Some(e)),
                                             }
                                         });
                                     }
                                 >
-                                    "Simpan Setelan"
+                                    {move || tr(lang.get(), "Save Settings", "Simpan Setelan")}
                                 </button>
                             </div>
                         </section>
 
                         <section class="glass-card">
-                            <h2 style="margin:0 0 0.35rem;font-size:0.95rem">"Status Impor WhatsApp"</h2>
+                            <h2 style="margin:0 0 0.35rem;font-size:0.95rem">
+                                {move || tr(lang.get(), "WhatsApp Direct Import Status", "Status Impor Langsung WhatsApp")}
+                            </h2>
                             <p class="field-hint">
-                                {if bridge::is_tauri() {
-                                    "Aktif melalui ContentProvider bawaan (com.rifgz.stixk.stickercontentprovider). Mendukung WhatsApp dan WhatsApp Business."
+                                {move || if bridge::is_tauri() {
+                                    tr(
+                                        lang.get(),
+                                        "Active via built-in ContentProvider (com.rifgz.stixk.stickercontentprovider). Supports WhatsApp and WhatsApp Business.",
+                                        "Aktif melalui ContentProvider bawaan (com.rifgz.stixk.stickercontentprovider). Mendukung WhatsApp dan WhatsApp Business.",
+                                    )
                                 } else {
-                                    "Sedang berjalan di pratinjau browser. Build APK Android lewat GitHub Actions untuk mengaktifkan tombol Tambah ke WhatsApp."
+                                    tr(
+                                        lang.get(),
+                                        "Running in browser preview. Install the Android APK release to enable direct Add to WhatsApp.",
+                                        "Sedang berjalan di pratinjau browser. Install rilis APK Android untuk mengaktifkan tombol Tambah ke WhatsApp.",
+                                    )
                                 }}
                             </p>
                         </section>
@@ -912,9 +1085,8 @@ fn App() -> impl IntoView {
                 }}
             </main>
 
-            // Floating Liquid Glass Bottom Dock
             <div class="dock-wrap">
-                <nav class="glass-dock" aria-label="Menu utama aplikasi">
+                <nav class="glass-dock" aria-label="Primary app navigation">
                     <button
                         type="button"
                         class="dock-tab"
@@ -924,7 +1096,7 @@ fn App() -> impl IntoView {
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
                             <path d="M4 7h15M15 3l4 4-4 4M20 17H5M9 13l-4 4 4 4" />
                         </svg>
-                        <span>"Konversi"</span>
+                        <span>{move || tr(lang.get(), "Convert", "Konversi")}</span>
                     </button>
                     <button
                         type="button"
@@ -936,7 +1108,7 @@ fn App() -> impl IntoView {
                             <rect x="3" y="4" width="18" height="16" rx="3" />
                             <path d="M3 10h18M9 10v10" />
                         </svg>
-                        <span>{move || format!("Koleksi ({})", saved_packs.get().len())}</span>
+                        <span>{move || format!("{} ({})", tr(lang.get(), "Library", "Koleksi"), saved_packs.get().len())}</span>
                     </button>
                     <button
                         type="button"
@@ -948,7 +1120,7 @@ fn App() -> impl IntoView {
                             <circle cx="12" cy="12" r="3.5" />
                             <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1" />
                         </svg>
-                        <span>"Setelan"</span>
+                        <span>{move || tr(lang.get(), "Settings", "Setelan")}</span>
                     </button>
                 </nav>
             </div>
