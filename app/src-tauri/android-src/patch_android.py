@@ -80,4 +80,19 @@ if "com.rifgz.stixk.fileprovider" not in existing_providers:
     )
 
 tree.write(MANIFEST, encoding="utf-8", xml_declaration=True)
-print("Patched AndroidManifest.xml and copied Kotlin sources successfully.")
+
+# Match Android adaptive icon background to STIXK icon canvas (#0A1219) so no white rim appears.
+VALUES_BG = ANDROID_MAIN / "res" / "values" / "ic_launcher_background.xml"
+VALUES_BG.parent.mkdir(parents=True, exist_ok=True)
+VALUES_BG.write_text(
+    '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0A1219</color>\n</resources>\n',
+    encoding="utf-8",
+)
+DRAWABLE_BG = ANDROID_MAIN / "res" / "drawable" / "ic_launcher_background.xml"
+if DRAWABLE_BG.exists():
+    DRAWABLE_BG.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android">\n    <solid android:color="#0A1219" />\n</shape>\n',
+        encoding="utf-8",
+    )
+
+print("Patched AndroidManifest.xml, adaptive icon background, and Kotlin sources successfully.")

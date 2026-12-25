@@ -77,10 +77,11 @@ jobs:
         working-directory: app/ui
         run: trunk build --release
 
-      - name: Initialize Tauri Android project and overlay WhatsApp ContentProvider
+      - name: Initialize Tauri Android project, generate STIXK icons, and overlay WhatsApp ContentProvider
         working-directory: app
         run: |
           tauri android init --ci
+          tauri icon src-tauri/icons/icon.png
           python3 src-tauri/android-src/patch_android.py
 
       - name: Build stripped Release Android APK (aarch64)
